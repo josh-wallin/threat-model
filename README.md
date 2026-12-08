@@ -7,10 +7,10 @@ each threat, how many threats it destroys, how many interceptors it uses,
 and how many threats get through.
 
 - **Use the tool:** <https://josh-wallin.github.io/threat-model/>
-- **User guide:** [docs/USER_GUIDE.md](docs/USER_GUIDE.md): enter laydowns
+- **User guide:** [docs/USER_GUIDE.md](docs/USER_GUIDE.md) ([PDF](docs/USER_GUIDE.pdf)): enter laydowns
   and attacks, run simulations, read and change results, and work with
   laydown and attack files.
-- **Developer guide:** [docs/DEVELOPER_GUIDE.md](docs/DEVELOPER_GUIDE.md):
+- **Developer guide:** [docs/DEVELOPER_GUIDE.md](docs/DEVELOPER_GUIDE.md) ([PDF](docs/DEVELOPER_GUIDE.pdf)):
   structure, file formats, data stores, directory layout, how to run the
   tests, and known issues.
 - **Engagement model:** [docs/ENGAGEMENT.md](docs/ENGAGEMENT.md): the
