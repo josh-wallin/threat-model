@@ -171,12 +171,6 @@ interceptors that the attack before it left. After the queue runs, the
 tool shows the results of the last attack. Select another target to see
 the result of the attack on that target.
 
-> **Known issue.** If the selected target is in the queue when you
-> click **▶ Simulate Queue**, its result may not show afterwards. Before
-> you run the queue, select a target that is not in the queue. The
-> attack is in the history in all cases. See the developer guide,
-> [Known issues](DEVELOPER_GUIDE.md#9-known-issues).
-
 ### 1.6 Read the results
 
 **Summary.** The summary shows the target, the threats launched, and the
@@ -384,7 +378,9 @@ The formats are in [2.7](#27-file-formats).
    - **Notes** (optional). Press Enter or click **Add System** to add the
      system.
 4. To change the chips of a system, click its chip count. To remove a
-   system, click **✕**.
+   system, click **✕**. To exclude a system from simulations but keep it
+   in the file, click **⊘**: the row shows **EXCLUDED**. Click **⊘** again
+   to include it.
 5. Type a name in **Laydown name** (optional).
 6. Click **⬇ Export Laydown**. The browser saves the file
    (`<name>_laydown.json`).
@@ -425,6 +421,10 @@ editor. The tool accepts any number.
 
 1. Click **Import Laydown**, and confirm.
 2. Select the laydown file.
+
+Importing a laydown starts a new game. It also clears the simulation
+history and the results. To keep a record of the earlier attacks, click
+**Export PDF** before you import.
 
 The laydown replaces the defenses at **all** targets. A target that is
 not in the file has no defenses. Each system starts loaded, which uses

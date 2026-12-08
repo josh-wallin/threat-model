@@ -29,7 +29,6 @@
 
 import XLSXModule from 'xlsx';
 const XLSX = XLSXModule;
-import * as fs   from 'fs';
 import * as path from 'path';
 
 // Fill colors that count as "no highlight" (white or empty RGB string).
@@ -127,8 +126,13 @@ const cellsB = parseSheet(fileB);
 const allAddrs = new Set([...cellsA.keys(), ...cellsB.keys()]);
 const disagreements = [];
 
-// Plain string sort: "A10" comes before "A2". The order is for display only.
-for (const addr of [...allAddrs].sort()) {
+// Sort by row, then by column ("A2" before "A10", "Z5" before "AA5").
+// decode_cell gives the 0-based { r, c } of an A1-style address.
+const byRowCol = (x, y) => {
+  const p = XLSX.utils.decode_cell(x), q = XLSX.utils.decode_cell(y);
+  return p.r - q.r || p.c - q.c;
+};
+for (const addr of [...allAddrs].sort(byRowCol)) {
   const a = cellsA.get(addr);
   const b = cellsB.get(addr);
   const rgbA = a?.rgb ?? null;

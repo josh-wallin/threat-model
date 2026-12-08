@@ -37,7 +37,8 @@
  * Combined PDF:      combined.pdf  (all combinations, sorted laydown → attack,
  *                    with title pages, duplex-safe odd-page breaks, bookmarks)
  * Spreadsheet:       results.xlsx  (one row per combination, one column per
- *                    attacked target: "<manifest> → <leakers per threat type>")
+ *                    attacked target: "<manifest> → <leakers per threat type>";
+ *                    two or more attacks on one target are joined by " | ")
  * Raw results:       sim_data.json (_getSimulationResults() output, keyed
  *                    "{laydown-name}__{attack-name}")
  *
@@ -417,8 +418,13 @@ const THREAT_LABELS = {
   fpv:          'FPV',
 };
 
+// Separator between two attacks on the same target in one cell.
+// verify-results.js splits the cell on the same text; keep the two in step.
+const ATTACK_SEPARATOR = ' | ';
+
 /**
- * Formats one attack as the text of one spreadsheet cell.
+ * Formats one attack as the text of one spreadsheet cell (or one part of a
+ * cell, when the combination attacks the target more than once).
  * verify-results.js parses this format back; keep the two in step.
  *
  * @param {object} attackEntry  one item of _getSimulationResults():
@@ -448,8 +454,8 @@ function formatCell(attackEntry) {
 /**
  * Writes results.xlsx: one row per combination, one column per attacked target.
  * Columns follow the order in which targets first appear in the results.
- * When one combination attacks the same target twice, the cell shows only
- * the last attack on it.
+ * When one combination attacks the same target two or more times, the cell
+ * shows all the attacks on it, in attack order, joined by ATTACK_SEPARATOR.
  *
  * @param {Array<object>} rows  { laydownDisplayName, attackDisplayName, attacks }
  *   per combination (layout above)
@@ -475,13 +481,14 @@ function buildSpreadsheet(rows, outDir) {
   const wsData  = [header];
 
   for (const row of rows) {
+    // targetId → cell text of each attack on it, in attack order
     const byTarget = {};
     for (const atk of row.attacks) {
-      byTarget[atk.targetId] = formatCell(atk);
+      (byTarget[atk.targetId] ||= []).push(formatCell(atk));
     }
     wsData.push([
       `${row.laydownDisplayName} / ${row.attackDisplayName}`,
-      ...targetOrder.map(id => byTarget[id] || ''),
+      ...targetOrder.map(id => (byTarget[id] || []).join(ATTACK_SEPARATOR)),
     ]);
   }
 

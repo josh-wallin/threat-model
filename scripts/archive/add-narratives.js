@@ -8,7 +8,7 @@
  * spreadsheet. Bookmarks include a child "Damage Narratives" entry per combo.
  *
  * Usage:
- *   node scripts/add-narratives.js <output-dir> <damage-levels.xlsx>
+ *   node scripts/archive/add-narratives.js <output-dir> <damage-levels.xlsx>
  * No npm script runs it. No options.
  *
  * Inputs:
@@ -27,7 +27,7 @@
  * chromium) and the `unzip` command.
  *
  * Status: ONE-OFF report step (June 2026 batch report). It is not part of the
- * normal workflow. scripts/update-narrative-titles.js replaces it and makes
+ * normal workflow. scripts/archive/update-narrative-titles.js replaces it and makes
  * the updated report (combined_with_narratives_update.pdf). The file names,
  * column names and attack names are fixed to the five June 2026 strategies.
  */
@@ -45,7 +45,7 @@ import XLSXModule                           from 'xlsx';
 const XLSX = XLSXModule;   // xlsx is a CommonJS package: use its default export
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const ROOT      = path.join(__dirname, '..');
+const ROOT      = path.join(__dirname, '..', '..');   // the file is in scripts/archive/
 
 // ── Static mappings ───────────────────────────────────────────────────────────
 
@@ -347,7 +347,7 @@ function addOutlines(pdfDoc, groups) {
 async function main() {
   const [,, outDir, xlsxPath] = process.argv;
   if (!outDir || !xlsxPath) {
-    console.error('Usage: node scripts/add-narratives.js <output-dir> <damage-levels.xlsx>');
+    console.error('Usage: node scripts/archive/add-narratives.js <output-dir> <damage-levels.xlsx>');
     process.exit(1);
   }
   if (!existsSync(outDir))   { console.error('Output dir not found:', outDir);  process.exit(1); }

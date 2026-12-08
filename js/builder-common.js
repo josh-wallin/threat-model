@@ -25,9 +25,9 @@
  *   - magazineInfoText(): the interceptor hint in the Blue add form.
  *   - File helpers: downloadJSON(), readJSONFile(), timestampedName(),
  *     slugify(), escapeHtml().
- *   - Draft persistence: loadBuilderState() / saveBuilderState() /
- *     clearBuilderState() for the builder-only localStorage keys
- *     (threatmodel_blue_builder_v1, threatmodel_red_builder_v1).
+ *   - Draft persistence: loadBuilderState() / saveBuilderState() for the
+ *     builder-only localStorage keys (threatmodel_blue_builder_v1,
+ *     threatmodel_red_builder_v1).
  *
  * Globals defined here: BUILDER_DATA, PLATFORM_GROUP_LABELS,
  * PLATFORM_SEARCH_TAGS, OPERATOR_SEARCH_KEYWORDS and every function below.
@@ -248,6 +248,8 @@ function platformTypeAheadItems() {
   const items = [];
   for (const [type, list] of Object.entries(groups)) {
     // Heading: the builder label, else the tool's threat-type label, else the raw type.
+    // THREAT_TYPE_LABELS comes from catalog.js, which loads first. The `?.`
+    // does not guard against a missing global: that still throws.
     const group = PLATFORM_GROUP_LABELS[type] || THREAT_TYPE_LABELS?.[type] || type;
     for (const p of list) {
       items.push({
@@ -719,14 +721,4 @@ function loadBuilderState(key) {
 function saveBuilderState(key, state) {
   try { localStorage.setItem(key, JSON.stringify(state)); }
   catch { /* non-critical */ }
-}
-
-/**
- * Remove a builder draft from localStorage.
- *
- * @param {string} key  the builder's localStorage key
- * Returns nothing. A storage error is ignored.
- */
-function clearBuilderState(key) {
-  try { localStorage.removeItem(key); } catch { /* non-critical */ }
 }

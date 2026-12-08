@@ -25,12 +25,13 @@
  * parameters in MODEL_MAP below.
  *
  * Usage:
- *   node scripts/generate-engagement-defaults.js            # read js/*.js from disk
- *   node scripts/generate-engagement-defaults.js --ref 6f5409c   # read legacy files from a git ref
- *   node scripts/generate-engagement-defaults.js --dry-run  # print, write nothing
- *   node scripts/generate-engagement-defaults.js --ref 9bded9b --clone vampire=ifpc2 \
+ *   node scripts/archive/generate-engagement-defaults.js            # read js/*.js from disk
+ *   node scripts/archive/generate-engagement-defaults.js --ref 6f5409c   # read legacy files from a git ref
+ *   node scripts/archive/generate-engagement-defaults.js --dry-run  # print, write nothing
+ *   node scripts/archive/generate-engagement-defaults.js --ref 9bded9b --clone vampire=ifpc2 \
  *        --insert f15i_patrol:after=fa18_patrol --lock f15i_patrol
- *   npm run defaults        # the last command above, as set in package.json
+ *   (package.json had this last command as `npm run defaults`; that entry is
+ *   removed because the script is archived.)
  *
  * Options:
  *   --ref REF             read js/engagement.js and js/engine.js from git commit REF
@@ -51,7 +52,7 @@
  * Status: ONE-OFF MIGRATION (Phase 1, October 2026). It is not part of the
  * normal workflow. js/engagement.js no longer exists on disk, so the script
  * works only with --ref. The data files have had manual edits since then (Pk
- * cells, doctrine lists). A new run (including `npm run defaults`) replaces
+ * cells, doctrine lists). A new run replaces
  * them with the legacy values and loses those edits. Edit the data files
  * directly, or use the Pk and Doctrine Builders in the tool.
  */
@@ -62,7 +63,7 @@ import { execSync }      from 'child_process';
 import { fileURLToPath } from 'url';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const ROOT      = path.join(__dirname, '..');
+const ROOT      = path.join(__dirname, '..', '..');   // the file is in scripts/archive/
 
 // ── CLI ───────────────────────────────────────────────────────────────────────
 

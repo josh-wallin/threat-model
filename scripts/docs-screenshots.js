@@ -153,9 +153,6 @@ await quiet();
 await shot('attack-queue', '#attack-queue');
 
 // ── Run the queue and show the Dubai result ──────────────────────────────────
-// Select a target that is not in the queue first (see "Known issues" in
-// docs/DEVELOPER_GUIDE.md: simulateQueue() loses the selected target's view).
-await page.selectOption('#target-select', 'riyadh');
 await page.click('#btn-simulate-queue');
 await page.waitForSelector('#modal-overlay:not(.hidden)');
 await shot('queue-confirm', '#modal-dialog');
@@ -172,10 +169,6 @@ await page.click('.btn-ov-cancel');
 await shot('results-final', '#results-final');
 
 // ── History ──────────────────────────────────────────────────────────────────
-// css/style.css uses --surface and --surface-raised for this panel but does
-// not define them (see "Known issues"). Define them here so that the image
-// shows the intended look. Remove this line when the stylesheet is fixed.
-await page.addStyleTag({ content: ':root { --surface: var(--bg-panel); --surface-raised: var(--bg-card); }' });
 await page.click('#btn-history');
 await page.waitForTimeout(1200);   // the panel slides in
 await shot('history-dialog', null);

@@ -95,7 +95,7 @@ for type in doctrine.typeOrder
     for systemId in doctrine.engage[type]
       for every deployed battery of that system (in range, not excluded)
         P, cost ← model(cell, remaining)
-        kills   ← round(engaged × P)        # engaged = min(remaining, floor(magazine / cost))
+        kills   ← round(engaged × P)        # engaged = min(remaining, floor(magazine / cost + 1e-9))
 ```
 
 Results are grouped `byThreatType[].platforms[].engagements[]`. Manual
@@ -210,10 +210,14 @@ The attack and the later ones are run again with their recorded draws.
 The section and the system's rows are tagged "outside doctrine", ✕ undoes
 it, and the report lists it.
 
-## Regenerating and checking the defaults
+## Checking the defaults
+
+The first `pk-table.json`, `doctrine.json` and engagement blocks were made
+from the legacy engine by `scripts/archive/generate-engagement-defaults.js`.
+That script is archived: running it now would overwrite later manual edits.
+Change the defaults with the Pk Builder and the Doctrine Builder instead.
 
 ```bash
-npm run defaults   # rebuild pk-table.json, doctrine.json and the engagement blocks from the legacy code at git ref 9bded9b
 npm run parity     # compare the engine against the legacy engine on every batch combination
 npm run e2e        # browser checks of the tool and both builders
 npm run batch -- --pk my-table.json --doctrine my-doctrine.json   # batch with a custom pair

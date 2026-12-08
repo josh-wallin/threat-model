@@ -21,8 +21,8 @@
 // ─────────────────────────────────────────────────────────────────────────────
 
 // The resolve function of the open modal's Promise, or null when no modal is
-// open. Only one modal exists: a second showModal() call replaces this value,
-// and the first Promise then never resolves.
+// open. Only one modal exists: a second showModal() call first resolves the
+// open modal's Promise with false (as Cancel or Escape), then replaces this value.
 let _modalResolve = null;
 
 /**
@@ -40,9 +40,11 @@ let _modalResolve = null;
  *                                     style: 'primary' | 'secondary' | 'danger'
  *                                     Defaults to a single OK button.
  * @returns {Promise<any>}  Resolves with the `value` of the button clicked,
- *                          or false if dismissed via the ESC key.
- *                          Side effects: fills #modal-title, #modal-body and
- *                          #modal-footer, and shows #modal-overlay.
+ *                          or false if dismissed via the ESC key, or false
+ *                          when a later showModal() call replaces this dialog.
+ *                          Side effects: resolves the Promise of a dialog
+ *                          that is still open with false; fills #modal-title,
+ *                          #modal-body and #modal-footer, and shows #modal-overlay.
  *
  * Usage:
  *   const ok = await showModal({
@@ -57,6 +59,9 @@ let _modalResolve = null;
  */
 function showModal({ title, message, html: htmlBody, buttons = [{ label: 'OK', value: true, style: 'primary' }] }) {
   return new Promise(resolve => {
+    // A dialog is still open: close its Promise as cancelled (false, the
+    // value of Cancel and Escape on every page), so its caller does not wait forever.
+    if (_modalResolve) _modalResolve(false);
     _modalResolve = resolve;
 
     document.getElementById('modal-title').textContent = title;

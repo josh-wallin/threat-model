@@ -69,7 +69,9 @@ shape and ignores `shots` with one warning per file. Version bumps to 1.1.
 
 ### Generated defaults
 
-`generate-engagement-defaults.js` writes `fire` from the legacy shot counts:
+`scripts/archive/generate-engagement-defaults.js` (archived; update it, or
+set the patterns by hand, if this plan is built) writes `fire` from the
+legacy shot counts:
 shots 1 → `S`, 2 → `S-S`, 3 → `S-S-S`; THAAD mrbm → `S-L-S` (decision 3).
 Pk cells drop `shots`. `--clone` copies the source's patterns too.
 

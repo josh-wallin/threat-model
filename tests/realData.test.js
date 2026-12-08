@@ -140,8 +140,8 @@ describe('Dubai worked example on shipped data (deterministic tiers)', () => {
   });
 
   // The drone doctrine does not list THAAD, so the drone pass has no THAAD row
-  // at all (the assertion checks for no row, not for a "Cannot engage" row).
-  it('THAAD gets a "Cannot engage" row against drones (listed for mrbm/srbm only)', () => {
+  // at all. ("Cannot engage" rows are only for doctrine systems with pk 0.)
+  it('THAAD gets no row against drones (the doctrine lists it for mrbm/srbm only)', () => {
     const r = runSimulationCore(manifest, defenses, {}, {}, cfg);
     const drone = r.byThreatType.find(t => t.threatType === 'drone');
     expect(drone.platforms[0].engagements.some(e => e.systemId === 'thaad')).toBe(false);

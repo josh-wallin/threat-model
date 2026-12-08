@@ -30,6 +30,11 @@
   --text:        #c9d1d9;
   --text-dim:    #8b949e;
   --text-bright: #f0f6fc;
+  /* Names used by the history dialog and the engagement prose */
+  --surface:        var(--bg-panel);
+  --surface-raised: var(--bg-card);
+  --text-primary:   var(--text-bright);
+  --text-muted:     var(--text-dim);
   --accent:      #58a6ff;
   --accent-dim:  #1f4a7a;
   --danger:      #f85149;
@@ -486,7 +491,9 @@ select option, select optgroup {
 .threat-fpv,
 .threat-drone_jet         { background: #1a2a3a; color: #79c0ff; border: 1px solid #1f4060; }
 .threat-cruise_missile    { background: #2a1a2a; color: #d2a8ff; border: 1px solid #4a2060; }
-.threat-ballistic_missile { background: #2a1a1a; color: #ffa657; border: 1px solid #602020; }
+.threat-ballistic_missile,
+.threat-srbm,
+.threat-mrbm              { background: #2a1a1a; color: #ffa657; border: 1px solid #602020; }
 .threat-hypersonic        { background: #2a2a1a; color: #e3b341; border: 1px solid #605020; }
 
 /* ── Mini-map ────────────────────────────────────────────────────────────── */
@@ -553,14 +560,6 @@ select option, select optgroup {
   font-family: var(--font-mono);
 }
 
-.info-description {
-  font-size: 12px;
-  color: var(--text-dim);
-  line-height: 1.6;
-  border-top: 1px solid var(--border-soft);
-  padding-top: 8px;
-  margin-top: 4px;
-}
 
 /* ── Defense layers ──────────────────────────────────────────────────────── */
 
@@ -815,9 +814,9 @@ select option, select optgroup {
 }
 
 .manifest-row.threat-row-drone,
+.manifest-row.threat-row-fpv,
 .manifest-row.threat-row-drone_jet         { border-left: 3px solid #4fa8d5; }
 .manifest-row.threat-row-cruise_missile    { border-left: 3px solid #b28fd4; }
-.manifest-row.threat-row-ballistic_missile { border-left: 3px solid #e07b39; }
 .manifest-row.threat-row-hypersonic        { border-left: 3px solid #d4b84f; }
 
 /* Coloured dot before the platform name, by threat type */
@@ -829,9 +828,9 @@ select option, select optgroup {
   align-self: center;
 }
 
-.threat-dot-ballistic_missile { background-color: #ffa657; }
 .threat-dot-cruise_missile    { background-color: #d2a8ff; }
 .threat-dot-drone,
+.threat-dot-fpv,
 .threat-dot-drone_jet         { background-color: #79c0ff; }
 .threat-dot-hypersonic        { background-color: #e3b341; }
 
@@ -847,12 +846,7 @@ select option, select optgroup {
 .manifest-type-label { font-size: 10px; color: var(--text-dim); opacity: 0.7; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .manifest-country { font-size: 11px; color: var(--text-dim); flex-shrink: 0; }
 
-/* Manifest count and total (no current script uses .manifest-count-ctrl) */
-.manifest-count-ctrl {
-  display: flex;
-  align-items: center;
-  gap: 4px;
-}
+/* Manifest count and total */
 .manifest-count {
   font-family: var(--font-mono);
   font-size: 13px;
@@ -1052,119 +1046,6 @@ select option, select optgroup {
   margin-bottom: 12px;
 }
 
-.result-layer-card {
-  background: var(--bg-card);
-  border: 1px solid var(--border-soft);
-  border-left: 3px solid var(--tier-color, #888);
-  border-radius: var(--radius);
-  overflow: hidden;
-}
-
-.result-layer-header {
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-  padding: 10px 12px;
-  gap: 8px;
-  border-bottom: 1px solid var(--border-soft);
-}
-
-.result-layer-title {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  flex-wrap: wrap;
-}
-
-.result-layer-name {
-  font-size: 13px;
-  font-weight: 700;
-  color: var(--text-bright);
-}
-
-.result-layer-qty {
-  font-size: 11px;
-  color: var(--text-dim);
-  font-family: var(--font-mono);
-}
-
-.result-layer-notes {
-  font-size: 11px;
-  color: var(--text-dim);
-  font-style: italic;
-}
-
-.result-layer-status {
-  font-size: 12px;
-  font-weight: 700;
-  white-space: nowrap;
-  padding: 3px 8px;
-  border-radius: 4px;
-}
-.status-none    { color: var(--text-dim); background: var(--bg); border: 1px solid var(--border-soft); }
-.status-all     { color: var(--success); background: #0d2b0d; border: 1px solid #1a5a1a; }
-.status-partial { color: var(--warn); background: var(--warn-dim); border: 1px solid #5a4500; }
-
-.result-layer-details {
-  padding: 8px 12px;
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-}
-
-/* Detail rows of the older layer result cards (no current script uses these classes) */
-.detail-row {
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-  gap: 8px;
-  font-size: 12px;
-  padding: 3px 0;
-  border-bottom: 1px solid var(--border-soft);
-}
-.detail-row:last-child { border-bottom: none; }
-
-.detail-type {
-  font-family: var(--font-mono);
-  font-size: 11px;
-  color: var(--text-dim);
-}
-
-.detail-stats {
-  display: flex;
-  align-items: center;
-  gap: 5px;
-  flex-wrap: wrap;
-  justify-content: flex-end;
-}
-
-.stat-killed { color: var(--success); font-weight: 700; font-family: var(--font-mono); }
-.stat-sep    { color: var(--text-dim); }
-.stat-total  { color: var(--text-dim); font-family: var(--font-mono); }
-.stat-pk     { color: var(--text-dim); font-size: 11px; }
-
-.detail-skip   .detail-note-text,
-.detail-exhaust .detail-note-text { color: var(--text-dim); font-style: italic; font-size: 11px; }
-.detail-note   { color: var(--text-dim); font-style: italic; font-size: 11px; }
-.detail-note-text { color: var(--text-dim); font-size: 11px; }
-
-/* Footer of the older layer result cards: threats in → threats out (not used now) */
-.result-layer-footer {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  padding: 7px 12px;
-  background: #0d1117;
-  border-top: 1px solid var(--border-soft);
-  font-size: 12px;
-  font-family: var(--font-mono);
-  flex-wrap: wrap;
-}
-
-.footer-in    { color: var(--text-dim); }
-.footer-arrow { color: var(--border); }
-.footer-out   { color: var(--text-bright); font-weight: 700; }
-
 /* ── Threat-type sections (simulation results) ───────────────────────────── */
 
 .threat-section {
@@ -1187,9 +1068,13 @@ select option, select optgroup {
   letter-spacing: 0.06em;
 }
 
-.threat-section-ballistic_missile { background: #221510; color: #ffa657; border-bottom-color: #602020; }
+/* One colour per engine threat type (the class is threat-section-<type>) */
+.threat-section-mrbm,
+.threat-section-srbm              { background: #221510; color: #ffa657; border-bottom-color: #602020; }
 .threat-section-cruise_missile    { background: #1e1228; color: #d2a8ff; border-bottom-color: #4a2060; }
-.threat-section-drone             { background: #0e1e2a; color: #79c0ff; border-bottom-color: #1f4060; }
+.threat-section-drone_jet,
+.threat-section-drone,
+.threat-section-fpv               { background: #0e1e2a; color: #79c0ff; border-bottom-color: #1f4060; }
 
 /* One block per attack platform inside a threat section (manifest order) */
 .platform-section + .platform-section { border-top: 1px dashed var(--border); }
@@ -1652,8 +1537,6 @@ select option, select optgroup {
   border-top: 1px solid var(--border-soft);
 }
 
-/* ── Emplacement management panel ───────────────────────────────────────── */
-
 /* ── Cross-target defense cards ──────────────────────────────────────────── */
 
 /* Dashed left border distinguishes cross-target cards from local cards */
@@ -1661,7 +1544,6 @@ select option, select optgroup {
   border-left-style: dashed !important;
 }
 
-/* "Placed at [Target] · X km" badge on cross-target cards */
 /* Shared patrol asset card */
 .patrol-card {
   border-left-color: #c17f2a !important;
@@ -1696,6 +1578,7 @@ select option, select optgroup {
 .patrol-badge + .operator-badge,
 .cross-target-badge + .operator-badge { margin-left: 6px; }
 
+/* "Placed at [Target] · X km" badge on cross-target cards */
 .cross-target-badge {
   font-size: 10px;
   font-family: var(--font-mono);
@@ -1833,13 +1716,13 @@ select option, select optgroup {
   .pr-leaked { font-weight: bold; }
   .pr-row-dim td { color: #999; }
 
-.pr-platform-row td {
-  background: #f0f0f0;
-  font-weight: 600;
-  font-size: 9.5px;
-  padding-top: 4px;
-  padding-bottom: 3px;
-}
+  .pr-platform-row td {
+    background: #f0f0f0;
+    font-weight: 600;
+    font-size: 9.5px;
+    padding-top: 4px;
+    padding-bottom: 3px;
+  }
   .pr-notes  { font-style: italic; color: #555; }
 
   /* ── Sub-summary / attack summary ─────────────────────────────────────── */
@@ -2077,8 +1960,9 @@ select option, select optgroup {
 }
 
 /* ══════════════════════════════════════════════════════════════════════════
-   Builder pages — blue/ (Laydown Builder) and red/ (Attack Builder)
-   These pages reuse the header, .btn*, .form-group, .add-defense-form,
+   Builder pages — blue/ (Laydown Builder) and red/ (Attack Builder);
+   pk/ and doctrine/ also load this file, under their own css/pk.css and
+   css/doctrine.css. These pages reuse the header, .btn*, .form-group, .add-defense-form,
    .manifest-row, .badge, .modal-* and .toast styles above.
    ══════════════════════════════════════════════════════════════════════════ */
 
@@ -2565,3 +2449,16 @@ select option, select optgroup {
   color: var(--text);
   font-size: 12px;
 }
+
+/* ─────────────────────────────────────────────────────────────────────────
+   Blue Builder: an entry excluded from the simulation (disabled: true).
+   The row is dimmed and its name is struck through, as on the tool's
+   .defense-card--disabled. The EXCLUDED badge (.disabled-sim-badge) and the
+   ⊘ button (.btn-toggle-defense) use the tool's rules above.
+   ───────────────────────────────────────────────────────────────────────── */
+.tc-defense-row--disabled {
+  opacity: 0.45;
+  border-left-color: var(--border-soft);
+}
+.tc-defense-row--disabled .tc-defense-name { text-decoration: line-through; }
+.tc-defense-row .disabled-sim-badge { margin: 0; }

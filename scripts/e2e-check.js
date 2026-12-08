@@ -18,13 +18,14 @@
  *
  * Usage:
  *   npm run e2e
- *   node scripts/e2e-check.js [--only tool|pk|doctrine|blue|red|reload|export|patrols|water|replay|used|caps|doctrine-off|attrition]
+ *   node scripts/e2e-check.js [--only tool|pk|doctrine|blue|red|reload|export|patrols|water|replay|used|caps|doctrine-off|attrition|fixes]
  *
  * Options:
  *   --only <section>  run one section. "tool" runs every section on the tool
  *                     page (tool, report summaries, water, replay, used, caps,
  *                     doctrine-off, attrition, reload, export, patrols).
- *                     pk, doctrine, blue and red run one builder page each.
+ *                     pk, doctrine, blue and red run one builder page each;
+ *                     fixes runs the checks of the December 2026 fixes.
  *                     Without --only, every section runs.
  *
  * Inputs: the repository files served over HTTP; data/defaults.json and
@@ -254,7 +255,6 @@ async function checkIndependentPatrols(browser, base) {
     await new Promise(r => setTimeout(r, 2));
     addDefense('al_dhafra_ab', 'f15e_patrol', 1, 'second');
     const ids = appTargetCatalog.flatMap(t => (t.defenses || []).filter(d => d.system === 'f15e_patrol').map(d => ({ t: t.id, id: d.id, q: d.quantity, op: d.operator })));
-    const nums = patrolNumbers();
     return { ids, labels: ids.map(x => `${x.t}: ${defLabel(x.id, 'F-15E')}`) };
   });
   const uniq = new Set(add.ids.map(x => x.id)).size;
@@ -266,8 +266,7 @@ async function checkIndependentPatrols(browser, base) {
 
   // 2. An attack on Al Dhafra: the two patrols fire from separate magazines with separate caps
   await page.selectOption('#target-select', 'dubai');   // the direct queue hook stores results for other targets only
-  const sim = await page.evaluate(() => {
-    const ids = getTarget('al_dhafra_ab').defenses.filter(d => d.system === 'f15e_patrol').map(d => d.id);
+  await page.evaluate(() => {
     window._setSeed(0);
     window._importAttackQueueDirect({ version: '1.0', attacks: [{ targetId: 'al_dhafra_ab', platforms: [{ platformId: 'shahed_136', quantity: 300 }] }] });
     return null;
@@ -430,7 +429,6 @@ async function checkLaydownExport(browser, base) {
     const after = { ammo: ammo(), shape: shape() };
     const diffs = Object.keys({ ...before.ammo, ...after.ammo }).filter(k => Math.abs((before.ammo[k] ?? -1) - (after.ammo[k] ?? -1)) > 1e-3).map(k => `${k}: ${before.ammo[k]} → ${after.ammo[k]}`);
     return { warnings, importWarnings: r.warnings, n: Object.values(data.defaults).flat().length, name: data.name, diffs, shapeSame: JSON.stringify(before.shape) === JSON.stringify(after.shape),
-             spent: Object.values(before.ammo).filter((v, i) => v < Object.values(after.ammo)[i] + 1).length,
              thaad: { mag: globalMagState.riyadh_d1, chips: data.defaults.riyadh[0].chips }, jeddahOff: !!findDefenseEntryById('jeddah_d1').disabled, data };
   });
   check(rt.warnings.length === 0 && rt.importWarnings.length === 0 && rt.n === nSys, `export: ${rt.n} systems exported and re-imported without warnings (default laydown: ${nSys})`);
@@ -619,7 +617,7 @@ async function checkReloadAndSwitching(browser, base) {
  * attacks. Verifies the Blue totals block: line format, group order (U.S.,
  * Israel, Ally/Partner), and numbers that match an inventory built
  * independently from the laydown and history, with starting − expended =
- * remaining. Ends with no page errors.
+ * remaining. Ends with no page errors (map tile 403s ignored).
  *
  * @param {import('playwright').Browser} browser  shared browser
  * @param {string} base  server base URL
@@ -686,7 +684,8 @@ async function checkReportSummaries(browser, base) {
                         .reduce((n, l) => n + +/\(-([\d.]+) ints\.\)/.exec(l)[1], 0);
   const patTot  = tl.find(m => m[1] === 'Ally/Partner' && m[2] === 'Patriot');
   check(patTot && +patTot[3] === patUsed, `summaries: Ally/Partner Patriot total is the sum of the partner Patriot lines (${patUsed})`);
-  check(errs.length === 0, 'summaries: no page errors ' + JSON.stringify(errs));
+  const realErrs = errs.filter(e => !/status of 403/.test(e));   // map tiles refused for 127.0.0.1
+  check(realErrs.length === 0, 'summaries: no page errors ' + JSON.stringify(realErrs));
   await page.close();
 }
 
@@ -1336,7 +1335,7 @@ async function checkAttrition(browser, base) {
  * only). The Saudi THAAD at Jeddah covers the Red Sea by default and Arrow
  * stays off. The per-system toggle still overrides the default. The list
  * comes from targets.json, not from the stored target object. Ends with no
- * page errors.
+ * page errors (map tile 403s ignored).
  *
  * @param {import('playwright').Browser} browser  shared browser
  * @param {string} base  server base URL
@@ -1379,7 +1378,8 @@ async function checkWaterCoverage(browser, base) {
   check(r.hasThaad && r.before.thaad === false && r.before.arrow === true, 'water: Saudi THAAD at Jeddah covers the Red Sea by default; Arrow stays excluded ' + JSON.stringify(r.before));
   check(r.toggled === true, 'water: the per-system toggle still overrides the default');
   check(r.stored === false, 'water: the list comes from targets.json, not the stored target object');
-  check(errs.length === 0, 'water: no page errors ' + JSON.stringify(errs));
+  const realErrs = errs.filter(e => !/status of 403/.test(e));   // map tiles refused for 127.0.0.1
+  check(realErrs.length === 0, 'water: no page errors ' + JSON.stringify(realErrs));
   await page.close();
 }
 
@@ -1757,6 +1757,252 @@ async function checkRedBuilder(browser, base) {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
+// Fixed issues (December 2026): one check for each fix that the browser shows
+// ─────────────────────────────────────────────────────────────────────────────
+
+/**
+ * Section "fixes": regression checks for the issues fixed in December 2026
+ * (docs/DEVELOPER_GUIDE.md, "Known issues"). Each check fails on the code
+ * before the fix.
+ *
+ * Tool page: the queue keeps the result of a selected target that is in the
+ * queue; attack numbers skip reloads; "nothing to reload" asks nothing; a
+ * page reload restores the shown history entry and its target; the battery
+ * edit rejects values above its maximum and asks before it cuts later
+ * history; Import Laydown clears the history; an attacks import starts a
+ * 0-chip entry empty and accepts a non-text type; the PDF table counts
+ * reserve draws; jet drones sort before drones; the history panel has a
+ * background; two dialogs in a row both resolve.
+ * Builders: the Pk Builder asks before it replaces custom tier multipliers;
+ * the Doctrine Builder keeps two locked systems in place and counts only
+ * removable entries in Clear All; the Blue Builder shows, toggles and exports
+ * disabled entries and survives a corrupted draft; the Red Builder rejects a
+ * negative salvo.
+ *
+ * @param {import('playwright').Browser} browser  shared browser
+ * @param {string} base  base URL of the static server
+ * @returns {Promise<void>}
+ */
+async function checkFixes(browser, base) {
+  console.log('\n── fixes ──');
+  const page = await browser.newPage();
+  const errs = collectErrors(page);
+  // Page helpers: answer the next dialog, select a target, make a queue entry, run a queue.
+  const HELPERS = () => {
+    window.__answer = async v => {
+      await new Promise(r => setTimeout(r, 30));
+      const open = !document.getElementById('modal-overlay').classList.contains('hidden');
+      const body = document.getElementById('modal-body').textContent;
+      if (open) _resolveModal(v);
+      return { open, body };
+    };
+    window.__select = id => { const s = document.getElementById('target-select'); s.value = id; s.dispatchEvent(new Event('change')); };
+    window.__entry  = (targetId, platformId, count) => ({ id: 'q_' + Math.random(), targetId, targetName: getTarget(targetId).name,
+                                                          targetCountry: getTarget(targetId).country || '', manifest: [{ platformId, count }] });
+    window.__runQueue = async entries => { attackQueue = entries; const p = simulateQueue(); await window.__answer(true); await p; };
+  };
+  // fresh(): open the tool with empty storage and install the helpers
+  const fresh = async () => {
+    await page.goto(base + '/index.html'); await page.waitForFunction(() => window._appReady === true, { timeout: 20000 });
+    await page.evaluate(() => localStorage.clear()); await page.reload(); await page.waitForFunction(() => window._appReady === true, { timeout: 20000 });
+    await page.evaluate(HELPERS);
+    await page.evaluate(() => { appAttrition = null; window._setSeed(0); });
+  };
+
+  // 1. Simulate Queue keeps the result of a selected target that is in the queue
+  await fresh();
+  const q = await page.evaluate(async () => {
+    __select('dubai');
+    await __runQueue([__entry('riyadh', 'shahed_136', 20), __entry('dubai', 'shahed_136', 20)]);   // selected target last
+    const a = { shown: !!lastSimResults, last: lastSimSnapshotId === simHistory[simHistory.length - 1].id,
+                panel: !document.getElementById('simulation-results').classList.contains('hidden') };
+    __select('dubai');
+    await __runQueue([__entry('dubai', 'fateh_110', 4), __entry('riyadh', 'shahed_136', 10)]);       // selected target not last
+    const dubaiId = simHistory[simHistory.length - 2].id;
+    __select('dubai');
+    return { a, b: { cached: perTargetState.dubai?.snapshotId === dubaiId, shown: lastSimSnapshotId === dubaiId } };
+  });
+  check(q.a.shown && q.a.last && q.a.panel && q.b.cached && q.b.shown, 'fixes: Simulate Queue keeps the result of the selected target ' + JSON.stringify(q));
+
+  // 2. Attack numbers skip reloads (history dialog and PDF)
+  const num = await page.evaluate(async () => {
+    const d = getTarget('dubai').defenses[0]; d.reloads = 5;
+    await performGlobalReload();
+    __select('dubai');
+    await __runQueue([__entry('dubai', 'shahed_136', 5)]);
+    openHistoryDialog();
+    const first = document.querySelector('#history-dialog-body .history-entry-label')?.textContent.split(' · ')[0];
+    const bg = getComputedStyle(document.querySelector('.history-dialog-panel')).backgroundColor;
+    closeHistoryDialog();
+    const div = document.createElement('div'); div.innerHTML = _buildPrintDocument();
+    return { first, bg, pdf: [...div.querySelectorAll('.pr-attack-num')].map(e => e.textContent.trim()) };
+  });
+  check(num.first === 'Attack #5' && JSON.stringify(num.pdf) === '["Attack #1","Attack #2","Attack #3","Attack #4","Attack #5"]',
+        'fixes: attack numbers skip the reload in the history and the PDF ' + JSON.stringify(num));
+  check(num.bg !== 'rgba(0, 0, 0, 0)' && num.bg !== 'transparent', 'fixes: the history panel has a background (CSS variables defined) ' + num.bg);
+
+  // 3. Nothing to reload: no dialog, no lost history
+  const rl = await page.evaluate(async () => {
+    navigateToSnapshot(0);
+    const n = simHistory.length;
+    const p = performGlobalReload(); const m = await __answer(false); await p;
+    return { asked: m.open, same: simHistory.length === n };
+  });
+  check(!rl.asked && rl.same, 'fixes: Reload with nothing to reload asks nothing and keeps the history ' + JSON.stringify(rl));
+
+  // 4. A page reload restores the shown history entry and its target
+  const want = await page.evaluate(() => {
+    __select('riyadh');
+    const i = simHistory.findIndex((s, k) => k > 0 && s.type === 'attack' && s.targetId === 'dubai');
+    navigateToSnapshot(i);
+    return { i, id: simHistory[i].id };
+  });
+  await page.reload(); await page.waitForFunction(() => window._appReady === true, { timeout: 20000 });
+  const got = await page.evaluate(() => ({ sel: selectedTargetId, id: lastSimSnapshotId, idx: _shownAttackSnapshotIndex() }));
+  check(got.sel === 'dubai' && got.id === want.id && got.idx === want.i, 'fixes: a page reload shows the same history entry and target ' + JSON.stringify({ want, got }));
+
+  // 5. Battery edit: above the maximum is refused; a change asks before it cuts later history
+  await page.evaluate(HELPERS);
+  const bat = await page.evaluate(async () => {
+    __select('dubai');
+    const def = getTarget('dubai').defenses[0];
+    const q0 = def.quantity, n0 = simHistory.length;
+    const edit = async (val, answer) => {
+      activateBatteryEdit(document.querySelector(`.qty-count-editable[data-defense-id="${def.id}"]`));
+      const input = document.querySelector('.qty-count-input');
+      input.value = String(val); input.blur();
+      const m = await __answer(answer); await new Promise(r => setTimeout(r, 30)); return m.open;
+    };
+    const over = await edit(25, true), q1 = def.quantity;
+    const asked = await edit(q0 + 1, false), q2 = def.quantity, n2 = simHistory.length;
+    return { over, q1, asked, q2, q0, n0, n2 };
+  });
+  check(!bat.over && bat.q1 === bat.q0 && bat.asked && bat.q2 === bat.q0 && bat.n2 === bat.n0,
+        'fixes: battery edit refuses 25 and asks before it cuts later history ' + JSON.stringify(bat));
+
+  // 6. Import Laydown starts a new game: history, caches, overrides and pending CAP moves cleared
+  const imp = await page.evaluate(async () => {
+    pendingCapMoves = { shared_f15i_patrol: 'riyadh' };
+    const data = await (await fetch('data/defaults.json')).json();
+    const p = importLaydown(new File([JSON.stringify(data)], 'l.json'));
+    const m = await __answer(true); await p; await new Promise(r => setTimeout(r, 150));
+    return { msg: m.body, hist: simHistory.length, caps: Object.keys(pendingCapMoves).length, cache: Object.keys(perTargetState).length, shown: !!lastSimResults };
+  });
+  check(/history/i.test(imp.msg) && /Export PDF/.test(imp.msg) && imp.hist === 1 && imp.caps === 0 && imp.cache === 0 && !imp.shown,
+        'fixes: Import Laydown clears the history, results and pending CAP moves ' + JSON.stringify(imp));
+
+  // 7. Attacks import: a 0-chip entry starts empty; a non-text platform type is a warning, not an error
+  const atk = await page.evaluate(async () => {
+    const d = getTarget('dubai').defenses[0]; d.loadouts = 0;
+    let threw = null, res = null;
+    try { res = _importAttackQueueDirect({ version: '1.0', attacks: [{ targetId: 'dubai', platforms: [{ platformId: 'shahed_136', quantity: 5, type: 7 }] }] }); }
+    catch (e) { threw = e.message; }
+    return { mag: globalMagState[d.id], threw, warn: (res?.warnings || []).some(w => /not text/.test(w)) };
+  });
+  check(atk.mag === 0 && !atk.threw && atk.warn, 'fixes: attacks import starts a 0-chip entry empty and accepts a non-text type ' + JSON.stringify(atk));
+
+  // 8. The per-attack PDF table counts reserve draws; jet drones sort before drones in the manifest
+  await fresh();
+  const pdfRow = await page.evaluate(async () => {
+    __select('dubai');
+    await __runQueue([__entry('dubai', 'shahed_136', 10)]);
+    const snap = JSON.parse(JSON.stringify(simHistory[simHistory.length - 1]));
+    const def = snap.allDefenses[0];
+    snap.preReloadsState = { [def.id]: 2 }; snap.reloadsState = { [def.id]: 1 };   // one chip drawn during the attack
+    const div = document.createElement('div'); div.innerHTML = _buildMagChangesSection(snap);
+    const jet = Object.values(PLATFORM_CATALOG).find(p => p.type === 'drone_jet');
+    attackManifest = [{ platformId: 'shahed_136', count: 1 }, { platformId: jet.id, count: 1 }];
+    renderAttackManifest();
+    const text = document.getElementById('attack-manifest').innerText;
+    return { reserve: /from reserve/.test(div.textContent), jetFirst: text.indexOf(jet.name) >= 0 && text.indexOf(jet.name) < text.indexOf('Shahed-136') };
+  });
+  check(pdfRow.reserve && pdfRow.jetFirst, 'fixes: PDF table counts reserve draws; jet drones sort before drones ' + JSON.stringify(pdfRow));
+
+  // 9. A second dialog resolves the first as cancelled; the second still works
+  const dlg = await page.evaluate(async () => {
+    const first = showModal({ title: 'One', message: 'one', buttons: [{ label: 'OK', value: true, style: 'primary' }] });
+    const second = showModal({ title: 'Two', message: 'two', buttons: [{ label: 'OK', value: true, style: 'primary' }] });
+    const a = await first;
+    _resolveModal(true);
+    return { a, b: await second, hidden: document.getElementById('modal-overlay').classList.contains('hidden') };
+  });
+  check(dlg.a === false && dlg.b === true && dlg.hidden, 'fixes: a second dialog cancels the first; the second resolves ' + JSON.stringify(dlg));
+  const toolErrs = errs.filter(e => !/status of 403/.test(e));   // map tiles refused for 127.0.0.1
+  check(toolErrs.length === 0, 'fixes: no page errors on the tool ' + JSON.stringify(toolErrs));
+  await page.evaluate(() => localStorage.clear());
+  await page.close();
+
+  // 10. Pk Builder: Load Default asks when only the tier multipliers would be lost
+  {
+    const p = await browser.newPage();
+    await p.goto(base + '/pk/'); await p.waitForFunction(() => window._pkReady === true);
+    await p.click('#btn-clear-all'); await p.click('#modal-footer button:has-text("Clear")');
+    await p.fill('#tier-low', '0.8'); await p.press('#tier-low', 'Tab');
+    await p.click('#btn-load-defaults'); await p.waitForTimeout(200);
+    const m = await p.evaluate(() => ({ open: !document.getElementById('modal-overlay').classList.contains('hidden'), msg: document.getElementById('modal-body').textContent }));
+    await p.click('#modal-footer button:has-text("Cancel")');
+    const low = await p.evaluate(() => window._pkState().table.tiers.low);
+    check(m.open && /tier multipliers/.test(m.msg) && low === 0.8, 'fixes: Pk Builder asks before it replaces custom tier multipliers ' + JSON.stringify({ m, low }));
+    await p.evaluate(() => localStorage.removeItem('threatmodel_pk_builder_v1'));
+    await p.close();
+  }
+
+  // 11. Doctrine Builder: two locked systems stay in place; Clear All counts only removable entries
+  {
+    const p = await browser.newPage();
+    await p.goto(base + '/doctrine/'); await p.waitForFunction(() => window._doctrineReady === true);
+    const order = await p.evaluate(() => {
+      window._doctrineApplyData({ version: '1.0', typeOrder: ['drone'], locked: ['patriot', 'thaad'], engage: { drone: ['thaad', 'patriot', 'nasams'] } });
+      moveSystem('drone', 2, 0);
+      return window._doctrineState().doctrine.engage.drone;
+    });
+    await p.evaluate(() => window._doctrineApplyData({ version: '1.0', typeOrder: ['drone'], locked: ['patriot'], engage: { drone: ['patriot', 'nasams'] } }));
+    await p.click('#btn-clear-all'); await p.waitForTimeout(100);
+    const msg = await p.evaluate(() => document.getElementById('modal-body').textContent);
+    await p.click('#modal-footer button:has-text("Clear")'); await p.waitForTimeout(100);
+    await p.click('#btn-clear-all'); await p.waitForTimeout(100);
+    const again = await p.evaluate(() => ({ modal: !document.getElementById('modal-overlay').classList.contains('hidden'), toast: document.getElementById('toast')?.textContent }));
+    check(JSON.stringify(order) === '["thaad","patriot","nasams"]' && /Remove all 1 system entry/.test(msg) && !again.modal && again.toast === 'Nothing to clear.',
+          'fixes: Doctrine Builder keeps locked systems in place; Clear All counts only removable entries ' + JSON.stringify({ order, msg, again }));
+    await p.evaluate(() => localStorage.removeItem('threatmodel_doctrine_builder_v1'));
+    await p.close();
+  }
+
+  // 12. Blue Builder: a corrupted draft is skipped; disabled entries are shown, toggled and exported
+  {
+    const p = await browser.newPage();
+    const perrs = collectErrors(p);
+    await p.goto(base + '/blue/'); await p.waitForFunction(() => window._blueReady === true);
+    await p.evaluate(() => localStorage.setItem('threatmodel_blue_builder_v1', JSON.stringify({ name: 'x', laydown: { doha: 'oops',
+      dubai: [null, { system: 'patriot', quantity: 1, operator: 'United States', chips: 1 }] } })));
+    await p.reload(); await p.waitForFunction(() => window._blueReady === true, { timeout: 10000 }).catch(() => {});
+    const draft = await p.evaluate(() => ({ ready: window._blueReady === true, doha: !!window._blueState?.().laydown.doha, dubai: window._blueState?.().laydown.dubai?.length }));
+    await p.evaluate(() => { window._blueApplyData({ version: '1.0', defaults: { doha: [
+      { system: 'patriot', quantity: 2, operator: 'Qatar', chips: 2, disabled: true }, { system: 'nasams', quantity: 1, operator: 'Qatar', chips: 1 } ] } }); renderAll(); });
+    const rows = await p.evaluate(() => [...document.querySelectorAll('#tc-doha .tc-defense-row')].map(r => r.classList.contains('tc-defense-row--disabled') && !!r.querySelector('.disabled-sim-badge')));
+    await p.click('#tc-doha .tc-defense-row:nth-child(2) .tc-btn-toggle');
+    await p.click('#tc-doha .tc-defense-row:nth-child(1) .tc-btn-toggle');
+    const flags = await p.evaluate(() => window._blueBuildExport('T').defaults.doha.map(e => e.disabled ?? null));
+    check(draft.ready && !draft.doha && draft.dubai === 1 && JSON.stringify(rows) === '[true,false]' && JSON.stringify(flags) === '[null,true]' && perrs.length === 0,
+          'fixes: Blue Builder skips a corrupted draft; shows, toggles and exports disabled entries ' + JSON.stringify({ draft, rows, flags, perrs }));
+    await p.evaluate(() => localStorage.removeItem('threatmodel_blue_builder_v1'));
+    await p.close();
+  }
+
+  // 13. Red Builder: a negative salvo shows the quantity error
+  {
+    const p = await browser.newPage();
+    await p.goto(base + '/red/'); await p.waitForFunction(() => window._redReady === true);
+    await p.click('#attack-col-0 .rc-platform'); await p.keyboard.type('Fateh'); await p.keyboard.press('Enter');
+    await p.fill('#attack-col-0 .rc-qty', '-3'); await p.press('#attack-col-0 .rc-qty', 'Enter');
+    const r = await p.evaluate(() => ({ toast: document.getElementById('toast')?.textContent, err: document.getElementById('toast')?.classList.contains('toast-error') }));
+    check(r.toast === 'Please enter a quantity.' && r.err, 'fixes: Red Builder rejects a negative salvo ' + JSON.stringify(r));
+    await p.evaluate(() => localStorage.removeItem('threatmodel_red_builder_v1'));
+    await p.close();
+  }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
 // Main
 // Runs the selected sections in order with one shared browser. The run order
 // differs from the order of the functions above. The browser and server
@@ -1781,6 +2027,7 @@ try {
   if (!ONLY || ONLY === 'doctrine') await checkDoctrineBuilder(browser, base);
   if (!ONLY || ONLY === 'blue')     await checkBlueBuilder(browser, base);
   if (!ONLY || ONLY === 'red')      await checkRedBuilder(browser, base);
+  if (!ONLY || ONLY === 'fixes')    await checkFixes(browser, base);
 } finally {
   await browser.close();
   server.close();

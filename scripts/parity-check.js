@@ -78,7 +78,7 @@ const OLD_REF    = opt('--old-ref', null);
 const SEEDS      = parseInt(opt('--seeds', '50'), 10);
 const TOL_PINNED = parseFloat(opt('--tol-pinned', '2'));   // both engines at the medium tier
 const TOL_MEAN   = parseFloat(opt('--tol-mean', '5'));     // new (deterministic) vs legacy mean over seeds
-if (!OLD_REF) { console.error('usage: node scripts/parity-check.js --old-ref <git-ref> [--seeds N] [--tol-pinned X] [--tol-mean Y] [--dump laydown attack n]'); process.exit(2); }
+if (!OLD_REF) { console.error('usage: node scripts/parity-check.js --old-ref <git-ref> [--seeds N] [--tol-pinned X] [--tol-mean Y] [--full-doctrine] [--dump laydown attack n]'); process.exit(2); }
 const OLD_RNG = '0.5';   // pinned value for the dump and the pinned stage
 // ── Loaders ───────────────────────────────────────────────────────────────────
 /**
@@ -193,7 +193,9 @@ function ingestLaydown(file) {
 
 /**
  * Deployed defense list for one target: own + enabled cross-target, as simulate() builds it.
- * Own entries that are switched off are left out. A cross-target defense is
+ * Own entries that are switched off are left out. Cross-target entries are
+ * kept also when they are switched off at their own location, as in the
+ * tool (_attackDefenses() in js/app.js). A cross-target defense is
  * kept when its range (or its per-threat-type range override) reaches the
  * target for at least one threat type it is capable of, and its operator is
  * the United States or the target's own country (the default-on rule).
@@ -212,7 +214,11 @@ function defensesFor(laydown, tid, dc) {
   for (const [oid, o] of Object.entries(T)) {
     if (oid === tid || !laydown[oid]) continue;
     const dist = hav(...t.location, ...o.location);   // location is [lat, lon]
-    // Note: the disabled flag is not checked here, unlike for own entries.
+    // The disabled flag is not checked here, unlike for own entries. This is
+    // the same as the tool: _attackDefenses() in js/app.js excludes a
+    // cross-target entry only by isCrossTargetDefenseDisabled() (the covered
+    // target's enable/disable lists and the operator rule), and by `disabled`
+    // only for a CAP moved to the target. No batch laydown sets `disabled`.
     for (const d of laydown[oid]) {
       const c = dc[d.system]; if (!c || c.range_km <= 0) continue;
       const ov = c.threatRangeOverrides || {};
@@ -320,10 +326,10 @@ if (dumpIdx >= 0) {
       const dc = engine === 'old' ? oldDC : newDC;
       const defs = defensesFor(laydown, atk.targetId, dc);
       let results;
-      if (engine === 'old') { const saved = Math.random; Math.random = () => parseFloat(OLD_RNG ?? '0.5');
+      if (engine === 'old') { const saved = Math.random; Math.random = () => parseFloat(OLD_RNG);
         try { results = oldEngine.runSimulationCore(manifest, defs, mag, {}, oldEngFns, oldPC, oldDC); } finally { Math.random = saved; } }
-      // OLD_RNG is a constant, so the mulberry32(0) fallback is never used.
-      else results = newEngine.runSimulationCore(manifest, defs, mag, {}, { pkTable, doctrine, defenseCatalog: newDC, platformCatalog: newPC, models: ENGAGEMENT_MODELS, rng: OLD_RNG != null ? () => parseFloat(OLD_RNG) : mulberry32(0) });
+      // Both engines run pinned at OLD_RNG (a constant).
+      else results = newEngine.runSimulationCore(manifest, defs, mag, {}, { pkTable, doctrine, defenseCatalog: newDC, platformCatalog: newPC, models: ENGAGEMENT_MODELS, rng: () => parseFloat(OLD_RNG) });
       mag = { ...mag, ...extractMag(engine, results) };
       if (i !== n) continue;
       console.log(`\n=== ${engine.toUpperCase()} engine — attack ${num} on ${atk.targetId}: ${manifest.map(m => m.count + '× ' + m.platformId).join(', ')}`);

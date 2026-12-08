@@ -10,7 +10,7 @@
  *   4. PDF page counts
  *
  * Usage:
- *   node scripts/verify-narratives.js
+ *   node scripts/archive/verify-narratives.js
  * No arguments, no options, no npm script. All input paths are fixed in main().
  *
  * Inputs (fixed paths):
@@ -25,7 +25,7 @@
  * Runs in: Node script. Needs the `unzip` command.
  *
  * Status: ONE-OFF check of the June 2026 narrative report made by
- * scripts/add-narratives.js. It is not part of the normal workflow. It runs
+ * scripts/archive/add-narratives.js. It is not part of the normal workflow. It runs
  * only on the original author's machine, with that batch output folder.
  */
 
@@ -42,7 +42,7 @@ const require = createRequire(import.meta.url);
 const XLSX = require('/Users/joshuawallin/Desktop/Threat Model/node_modules/xlsx');
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const ROOT      = path.join(__dirname, '..');
+const ROOT      = path.join(__dirname, '..', '..');   // the file is in scripts/archive/
 
 // ── Same static mappings as add-narratives.js ─────────────────────────────────
 

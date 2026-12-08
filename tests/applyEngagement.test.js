@@ -122,3 +122,36 @@ describe('applyEngagement — directed energy (shots 0)', () => {
     expect(applyEngagement(10, 0.5, 0, 0).killed).toBe(5);
   });
 });
+
+// Float tolerance: floor(magazine / shots + 1e-9), as in forcedResult(). A
+// division that a float error puts just below a whole number must not lose
+// one engagement, and the last engagement spends at most the magazine.
+describe('applyEngagement — float tolerance', () => {
+
+  it('engages every threat when magazine / shots is a whole number with a float error', () => {
+    // 0.3 / 0.1 computes 2.9999999999999996: without the tolerance only 2 are engaged.
+    const r = applyEngagement(3, 1.0, 0.3, 0.1);
+    expect(r.engaged).toBe(3);
+    expect(r.killed).toBe(3);
+    expect(r.interceptorsUsed).toBe(0.3);
+    expect(r.magazineRemaining).toBe(0);
+    expect(r.note).toBeNull();
+  });
+
+  it('spreads the last gun burst over 51 threats without losing one', () => {
+    // One 150-round burst over 51 threats: 150 / (150 / 51) computes 50.99999999999999.
+    const half = shotsLeft => shotsLeft / 150;   // a short burst, as in the gun model
+    const r = applyEngagement(51, 1 / 51, 150, 150 / 51, half);
+    expect(r.engaged).toBe(51);
+    expect(r.partial).toBeNull();                // all 51 are full engagements
+    expect(r.interceptorsUsed).toBe(150);
+    expect(r.magazineRemaining).toBe(0);         // never below 0
+  });
+
+  it('does not change exact fractional cases (THAAD 1.5 shots)', () => {
+    const r = applyEngagement(10, 1.0, 4.5, 1.5);   // 4.5 / 1.5 = 3 exactly
+    expect(r).toMatchObject({ engaged: 3, killed: 3, interceptorsUsed: 4.5, magazineRemaining: 0 });
+    // Just below a whole engagement: the tolerance (1e-9) is far smaller than this gap.
+    expect(applyEngagement(10, 1.0, 4.49, 1.5).engaged).toBe(2);
+  });
+});

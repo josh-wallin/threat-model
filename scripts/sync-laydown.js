@@ -22,7 +22,8 @@
  *
  * Output: data/defaults.json keeps its version and _instructions block; its
  * `defaults` becomes the source's (legacy `reloads` written as `chips`).
- * Nothing is written when the laydown is unchanged.
+ * Nothing is written when the laydown is unchanged (a different key order
+ * alone is not a change).
  *
  * Usage:
  *   node scripts/sync-laydown.js <path-or-url> [--check] [--summary FILE]
@@ -64,9 +65,9 @@ const ENTRY_FIELDS  = ['id', 'system', 'quantity', 'notes', 'operator', 'chips',
 
 const args    = process.argv.slice(2);
 // The source is the first argument that is not a flag and is not the FILE
-// value that follows --summary. indexOf() finds the first copy of the
-// argument, so a source string that is identical to the FILE value is skipped.
-const source  = args.find(a => !a.startsWith('--') && args[args.indexOf(a) - 1] !== '--summary');
+// value that follows --summary. The check uses the position of each argument,
+// so a source string that is identical to the FILE value is still found.
+const source  = args.find((a, i) => !a.startsWith('--') && args[i - 1] !== '--summary');
 const CHECK   = args.includes('--check');
 const summaryIdx  = args.indexOf('--summary');
 const SUMMARY = summaryIdx >= 0 ? args[summaryIdx + 1] : null;
@@ -144,6 +145,22 @@ async function readSource(src) {
  * @returns {*} the parsed value (throws on a missing file or bad JSON)
  */
 function readJson(p) { return JSON.parse(fs.readFileSync(p, 'utf8')); }
+
+/**
+ * JSON text of a value with the keys of every object in sorted order, so
+ * two values that differ only in key order give the same text. Array order
+ * is kept (the order of entries counts).
+ *
+ * @param {*} v  any JSON value
+ * @returns {string} the canonical JSON text
+ */
+function canonicalJson(v) {
+  if (Array.isArray(v)) return `[${v.map(canonicalJson).join(',')}]`;
+  if (v && typeof v === 'object') {
+    return `{${Object.keys(v).sort().map(k => `${JSON.stringify(k)}:${canonicalJson(v[k])}`).join(',')}}`;
+  }
+  return JSON.stringify(v);
+}
 
 /**
  * Checks a parsed laydown against the catalogs and builds the clean
@@ -240,8 +257,8 @@ function describeChanges(oldDefaults, newDefaults, targetNames, systemNames) {
   const lines = [];
   // "<System name> (<operator>)"
   const label = e => `${systemNames.get(e.system) || e.system} (${e.operator})`;
-  // "qty N, M chip(s)[, "notes"]"; a missing chips value shows as 1. `disabled` is not shown.
-  const fmt   = e => `qty ${e.quantity}, ${e.chips ?? 1} chip${(e.chips ?? 1) === 1 ? '' : 's'}${e.notes ? `, "${e.notes}"` : ''}`;
+  // "qty N, M chip(s)[, "notes"][, disabled]"; a missing chips value shows as 1.
+  const fmt   = e => `qty ${e.quantity}, ${e.chips ?? 1} chip${(e.chips ?? 1) === 1 ? '' : 's'}${e.notes ? `, "${e.notes}"` : ''}${e.disabled ? ', disabled' : ''}`;
   const ids = new Set([...Object.keys(oldDefaults), ...Object.keys(newDefaults)]);
   // Targets in data/targets.json order first, then any ids not in the catalog.
   for (const t of [...targetNames.keys()].filter(t => ids.has(t)).concat([...ids].filter(t => !targetNames.has(t)))) {
@@ -251,8 +268,8 @@ function describeChanges(oldDefaults, newDefaults, targetNames, systemNames) {
     for (const [id, e] of after) {
       const o = before.get(id);
       if (!o) lines.push(`${name}: added ${label(e)}, ${fmt(e)}`);
-      // Compared as JSON text, so a different key order also counts as a change.
-      else if (JSON.stringify(o) !== JSON.stringify(e)) lines.push(`${name}: ${label(e)} ${fmt(o)} → ${fmt(e)}`);
+      // Compared as canonical JSON text, so a different key order alone is not a change.
+      else if (canonicalJson(o) !== canonicalJson(e)) lines.push(`${name}: ${label(e)} ${fmt(o)} → ${fmt(e)}`);
     }
     for (const [id, e] of before) if (!after.has(id)) lines.push(`${name}: removed ${label(e)}`);
   }
@@ -284,9 +301,9 @@ if (errors.length) fail(`The laydown failed validation (${errors.length} problem
 
 const current = readJson(DEFAULTS_PATH);
 const nEntries = Object.values(out).reduce((n, l) => n + l.length, 0);
-// JSON text comparison: key order counts. A file with the same values in a
-// different key order is rewritten once in the normal order.
-if (JSON.stringify(current.defaults) === JSON.stringify(out)) {
+// Canonical JSON comparison: key order does not count, so a file with the
+// same values in a different key order is unchanged (and not rewritten).
+if (canonicalJson(current.defaults) === canonicalJson(out)) {
   console.log(`[sync-laydown] Valid: ${Object.keys(out).length} locations, ${nEntries} systems. Unchanged — nothing to do.`);
   setOutput('changed', 'false');
   process.exit(0);

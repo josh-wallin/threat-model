@@ -15,10 +15,9 @@
  *   PLATFORM_CATALOG    { platformId: entry } — filled the same way with
  *                       buildPlatformCatalog()
  *   TIER_COLORS         display colour for each tier (1–6)
- *   TIER_LABELS         display name for each tier; the same text as
- *                       _TIER_LABELS in js/engine.js
  *   THREAT_TYPE_LABELS  display name for each threat type
  *   THREAT_TYPE_ICONS   icon text shown before a threat type label
+ * The tier display names (TIER_LABELS) come from js/engine.js.
  *
  * The two catalogs are `const` objects: the loaders change their keys in
  * place and never replace the objects, so every script keeps a valid reference.
@@ -52,15 +51,8 @@ const TIER_COLORS = {
   6: '#d44f4f'
 };
 
-// Tier number → display name. Keep in step with _TIER_LABELS in js/engine.js.
-const TIER_LABELS = {
-  1: 'Exo-Atmospheric',
-  2: 'Upper Endo-Atmospheric',
-  3: 'Mid-Range SAM',
-  4: 'Short-Range SAM',
-  5: 'SHORAD',
-  6: 'Close-In Defense'
-};
+// Tier number → display name: TIER_LABELS is defined in js/engine.js (one
+// copy for the engine and the pages), not here.
 
 // Threat type → display name. Contains the six engine threat types (THREAT_TYPES
 // in js/engine.js) and two more keys: ballistic_missile (display only) and

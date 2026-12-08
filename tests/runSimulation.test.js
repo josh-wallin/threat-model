@@ -1,6 +1,8 @@
 /**
  * runSimulation.test.js — runSimulationCore() with mock catalogs, a mock Pk
  * table and a mock doctrine. Deterministic: tiers are 1.0 and rng is fixed.
+ * The file also tests attritionArrivals(), the normalizers and
+ * buildDefenseCatalog().
  *
  * Runs in: Vitest (`npm test`).
  * Fixtures: buildMockConfig() and the MOCK_* objects from tests/setup.js.
@@ -13,9 +15,10 @@
  * Math.round rounds x.5 up.
  */
 
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
 import {
   runSimulationCore, normalizeDoctrine, normalizePkTable, groupManifest, allEngagements, createDrawLog, attritionArrivals,
+  buildDefenseCatalog,
   buildMockConfig, MOCK_DOCTRINE, MOCK_PK_TABLE, mkDef, extractMag, seq
 } from './setup.js';
 
@@ -249,6 +252,13 @@ describe('runSimulationCore — magazine', () => {
     const r = run([{ platformId: 'drone_a', count: 10 }], [mkDef('s1', 'sam')], { s1: 1 });
     const e = allEngagements(r)[0];
     expect(e).toMatchObject({ killed: 1, interceptorsUsed: 1, magazineRemaining: 0, partialShots: 1 });
+  });
+
+  it('never records a negative interceptorsUsed (negative start magazine)', () => {
+    // A start magazine of −5 is reported as 0 remaining; 0 − (−5) would be −5 used.
+    const r = run([{ platformId: 'drone_a', count: 3 }], [mkDef('s1', 'sam')], { s1: -5 });
+    expect(allEngagements(r)[0]).toMatchObject({ magazineAtStart: -5, interceptorsUsed: 0, magazineRemaining: 0,
+      killed: 0, note: 'Magazine exhausted' });
   });
 
   it('does not change initialMagazineState', () => {
@@ -572,6 +582,18 @@ describe('runSimulationCore — incoming overrides', () => {
     expect(r.byThreatType[0].platforms[1]).toMatchObject({ platformId: 'drone_b', addedCount: 0, finalCount: 0 });
   });
 
+  it('ignores an `incoming` on an entry the pass cannot reach', () => {
+    // s1 is excluded for drones, so it never engages: its override must not
+    // change any result, add rows or draw random numbers.
+    let calls = 0;
+    const config = buildMockConfig({ rng: () => { calls++; return 0.5; }, overrides: { drone: { drone_a: { s1: { incoming: 6 } } } } });
+    const r = run(drones, [...defs, mkDef('g1', 'gun')], {}, { drone: ['s1'] }, config);
+    expect(allEngagements(r).map(e => e.defId)).toEqual(['shared_cap']);
+    expect(r.totalAdded).toBe(0);
+    expect(r.totalOut).toBe(0);
+    expect(calls).toBe(0);
+  });
+
   it('records no extra rows and draws nothing for layers it passes with no threats', () => {
     let calls = 0;
     const r = run(drones, defs, {}, {}, buildMockConfig({ rng: () => { calls++; return 0.5; } }));
@@ -591,6 +613,21 @@ describe('runSimulationCore — organic attrition', () => {
     expect(attritionArrivals(20, 5)).toBe(19);
     expect(attritionArrivals(1, 15)).toBe(1);
     expect(attritionArrivals(40, 0)).toBe(40);
+  });
+
+  it('clamps the rate to 100 % and never gives a negative or −0 count', () => {
+    // toBe() uses Object.is(), so −0 fails toBe(0).
+    expect(attritionArrivals(40, 100)).toBe(0);
+    expect(attritionArrivals(0, 50)).toBe(0);
+    expect(attritionArrivals(40, 150)).toBe(0);
+    expect(attritionArrivals(40, 1000)).toBe(0);
+    expect(attritionArrivals(40, -20)).toBe(40);   // a negative rate is no loss
+  });
+
+  it('loses the whole salvo, and no more, above 100 %', () => {
+    const r = run([{ platformId: 'drone_a', count: 25 }], [mkDef('s1', 'sam')], {}, {}, buildMockConfig({ attrition: { drone: 120 } }));
+    expect(r).toMatchObject({ totalIn: 25, totalAttrited: 25, totalOut: 0 });
+    expect(allEngagements(r)).toHaveLength(0);
   });
 
   it('removes the lost platforms before the first layer, per platform, and reports them', () => {
@@ -645,5 +682,48 @@ describe('normalizeDoctrine / normalizePkTable', () => {
     expect(Object.keys(table.cells).sort()).toEqual(['bmd', 'cap', 'gun', 'laser', 'sam']);
     expect(warnings.some(w => /bogus/.test(w))).toBe(true);
     expect(warnings.some(w => /clamped/.test(w))).toBe(true);
+  });
+});
+
+// ── Catalog builder ───────────────────────────────────────────────────────────
+
+// buildDefenseCatalog: the warning for an unknown engagement model and the
+// description text.
+describe('buildDefenseCatalog', () => {
+
+  it('warns once per unknown engagement model name', () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      const catalog = buildDefenseCatalog([
+        { id: 'a', name: 'A', engagement: { model: 'kinetik' } },
+        { id: 'b', name: 'B', engagement: { model: 'kinetik' } },
+        { id: 'c', name: 'C', engagement: { model: 'laser' } },
+        { id: 'd', name: 'D', engagement: { model: 'gun' } },
+        { id: 'e', name: 'E' }                                   // no block: kinetic
+      ]);
+      expect(warn).toHaveBeenCalledTimes(2);
+      expect(warn.mock.calls[0][0]).toMatch(/"kinetik".*"a"/);
+      expect(warn.mock.calls[1][0]).toMatch(/"laser".*"c"/);
+      expect(catalog.a.engagement.model).toBe('kinetik');      // the catalog is not changed
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it('gives no warning for the mock systems', () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      buildMockConfig();
+      expect(warn).not.toHaveBeenCalled();
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it('describes a missing range as "not set"', () => {
+    const catalog = buildDefenseCatalog([{ id: 'x', name: 'X' }, { id: 'y', name: 'Y', range_km: 15 }, { id: 'z', name: 'Z', range_km: 0 }]);
+    expect(catalog.x.description).toBe('Range: not set');
+    expect(catalog.y.description).toBe('Range: 15 km');
+    expect(catalog.z.description).toBe('Range: 0 km');
   });
 });

@@ -19,8 +19,8 @@
  *     run. Any legacy `reloads` field on an entry is replaced by `chips`.
  *
  * Usage:
- *   node scripts/apply-reloads.js [path-to-xlsx]
- *   node scripts/apply-reloads.js          # defaults to ~/Downloads/Loadout Laydowns (1).xlsx
+ *   node scripts/archive/apply-reloads.js [path-to-xlsx]
+ *   node scripts/archive/apply-reloads.js          # defaults to ~/Downloads/Loadout Laydowns (1).xlsx
  * No npm script runs it. No options.
  *
  * Inputs:  the xlsx workbook (sheets "Base" and "Strategy 1" … "Strategy 5";
@@ -48,7 +48,7 @@ import * as os   from 'os';
 import { fileURLToPath } from 'url';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const ROOT      = path.join(__dirname, '..');
+const ROOT      = path.join(__dirname, '..', '..');   // the file is in scripts/archive/
 
 // ── Spreadsheet column name → JSON system ID ──────────────────────────────────
 // Columns not listed here are ignored. Aegis (SM-2/3/6) and patrol systems have no column.

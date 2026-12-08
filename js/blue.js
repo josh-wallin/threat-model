@@ -68,8 +68,9 @@ function chipText(chips) {
   return `${chips} chip${chips === 1 ? '' : 's'}`;
 }
 
-// laydown entries can also carry `disabled: true` and `sharedId` (kept from
-// an imported file); see applyLaydownData().
+// laydown entries can also carry `disabled: true` (excluded from the
+// simulation; kept from an imported file or set with the row's ⊘ button) and
+// `sharedId` (kept from an imported file); see applyLaydownData().
 let laydown     = {};   // { [targetId]: [ { system, quantity, notes, operator, chips } ] }
 let laydownName = '';   // text of the "Laydown name" field
 
@@ -88,7 +89,9 @@ function persistBlue() {
 
 /**
  * Load the saved draft from localStorage into `laydown` and `laydownName`,
- * and convert chip fields of older drafts.
+ * and convert chip fields of older drafts. A target whose value is not an
+ * array, and an entry that is not an object, are dropped with a console
+ * warning, so a damaged draft does not stop the page.
  *
  * @returns {boolean} true if a saved draft existed (even an empty one)
  */
@@ -97,6 +100,20 @@ function restoreBlue() {
   if (!s) return false;
   laydownName = typeof s.name === 'string' ? s.name : '';
   laydown     = (s.laydown && typeof s.laydown === 'object' && !Array.isArray(s.laydown)) ? s.laydown : {};
+
+  // Drop the values that the page cannot show.
+  for (const [targetId, entries] of Object.entries(laydown)) {
+    if (!Array.isArray(entries)) {
+      console.warn(`[blue] restoreBlue: draft value for target "${targetId}" is not an array — skipped`);
+      delete laydown[targetId];
+      continue;
+    }
+    const valid = entries.filter(e => e && typeof e === 'object' && !Array.isArray(e));
+    if (valid.length !== entries.length) {
+      console.warn(`[blue] restoreBlue: ${entries.length - valid.length} invalid entr${entries.length - valid.length !== 1 ? 'ies' : 'y'} at target "${targetId}" — skipped`);
+      laydown[targetId] = valid;
+    }
+  }
 
   // Older drafts stored the same total as `loadouts`, and drafts older than
   // that stored `reloads` (resupply count, not counting the initial load).
@@ -389,9 +406,11 @@ function fillCard(card, target) {
     const added = addEntries(target.id, systemId, qty, notes, operator, chips);
     if (added > 0) {
       persistBlue();
-      refreshCard(target.id);   // rebuilds the card with its form closed
-      // A new patrol can change the #numbers shown on other cards.
+      // Rebuild the card with its form closed. A new patrol can change the
+      // #numbers shown on other cards: refreshPatrolCards() redraws every card
+      // that lists the patrol type, and this card lists it now.
       if (DEFENSE_CATALOG[systemId]?.isShared) refreshPatrolCards(systemId);
+      else refreshCard(target.id);
       showToast(`Added ${added} system${added !== 1 ? 's' : ''} to ${target.name}.`);
     }
   });
@@ -406,8 +425,10 @@ function fillCard(card, target) {
 
 /**
  * Create the list row of one added entry: name (with patrol number),
- * quantity or "patrol asset", operator, a clickable chip count, notes, and a
- * ✕ remove button. The row's left colour is the system's tier colour.
+ * quantity or "patrol asset", operator, a clickable chip count, notes, a ⊘
+ * exclude button and a ✕ remove button. The row's left colour is the
+ * system's tier colour. An entry with `disabled: true` (excluded from the
+ * simulation) is dimmed and shows an EXCLUDED badge, as on the tool's cards.
  *
  * @param {string} targetId  target id
  * @param {object} entry     the laydown entry
@@ -416,8 +437,9 @@ function fillCard(card, target) {
  */
 function buildRow(targetId, entry, index) {
   const catalog = DEFENSE_CATALOG[entry.system];
+  const off = entry.disabled === true;
   const row = document.createElement('div');
-  row.className = 'tc-defense-row';
+  row.className = `tc-defense-row${off ? ' tc-defense-row--disabled' : ''}`;
   row.style.setProperty('--tier-color', TIER_COLORS[catalog?.tier] || '#888');
 
   const qtyLabel = catalog?.isShared ? 'patrol asset' : `${entry.quantity} system${entry.quantity !== 1 ? 's' : ''}`;
@@ -427,11 +449,15 @@ function buildRow(targetId, entry, index) {
       <span class="tc-defense-sub">${qtyLabel} · ${escapeHtml(entry.operator || '')} · <span class="tc-chips-edit" role="button" tabindex="0" title="Click to change the chips">${chipText(entry.chips)}</span></span>
       ${entry.notes ? `<span class="tc-defense-notes">${escapeHtml(entry.notes)}</span>` : ''}
     </div>
+    ${off ? '<span class="disabled-sim-badge">EXCLUDED</span>' : ''}
+    <button type="button" class="btn-icon btn-toggle-defense tc-btn-toggle${off ? ' is-disabled' : ''}"
+      title="${off ? 'Re-enable for simulation' : 'Exclude from simulation'}" aria-pressed="${off}">⊘</button>
     <button type="button" class="btn-icon tc-btn-remove" title="Remove">✕</button>`;
 
   row.querySelector('.tc-btn-remove').addEventListener('click', () => {
     removeEntry(targetId, index);
   });
+  row.querySelector('.tc-btn-toggle').addEventListener('click', () => toggleEntryDisabled(targetId, index, row));
   const chipSpan = row.querySelector('.tc-chips-edit');
   chipSpan.addEventListener('click', () => editRowChips(targetId, index, row, chipSpan));
   chipSpan.addEventListener('keydown', e => {
@@ -486,6 +512,28 @@ function editRowChips(targetId, index, row, span) {
     if (e.key === 'Escape') { e.preventDefault(); finish(false); }
   });
   input.addEventListener('blur', () => finish(true));
+}
+
+/**
+ * Switch the `disabled` flag of one entry (the row's ⊘ button). A disabled
+ * entry is excluded from the simulation in the tool; export keeps the flag.
+ * Only the row is redrawn, so an open add form is kept. The focus goes to
+ * the new row's ⊘ button, so the keyboard user stays in place.
+ *
+ * @param {string} targetId  target id
+ * @param {number} index     the entry's index in laydown[targetId]
+ * @param {HTMLElement} row  the entry's row (replaced)
+ * Returns nothing. Saves the draft.
+ */
+function toggleEntryDisabled(targetId, index, row) {
+  const entry = laydown[targetId]?.[index];
+  if (!entry) return;
+  if (entry.disabled === true) delete entry.disabled;
+  else entry.disabled = true;
+  persistBlue();
+  const next = buildRow(targetId, entry, index);
+  row.replaceWith(next);
+  next.querySelector('.tc-btn-toggle').focus();
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -594,7 +642,8 @@ function addOneEntry(targetId, systemId, quantity, notes, operator, chips) {
  * @param {string} targetId  target id
  * @param {number} index     the entry's index in laydown[targetId]
  * Returns nothing. Saves the draft and redraws the card (and every card with
- * the same patrol type, so patrol numbers stay right).
+ * the same patrol type, so patrol numbers stay right). Each card is redrawn
+ * one time.
  */
 function removeEntry(targetId, index) {
   const arr = laydown[targetId];
@@ -602,8 +651,10 @@ function removeEntry(targetId, index) {
   const [removed] = arr.splice(index, 1);
   if (arr.length === 0) delete laydown[targetId];
   persistBlue();
-  refreshCard(targetId);
-  if (DEFENSE_CATALOG[removed?.system]?.isShared) refreshPatrolCards(removed.system);
+  const patrol = DEFENSE_CATALOG[removed?.system]?.isShared ? removed.system : null;
+  // refreshPatrolCards() also redraws this card when it still lists the patrol type.
+  if (!patrol || !entriesFor(targetId).some(e => e.system === patrol)) refreshCard(targetId);
+  if (patrol) refreshPatrolCards(patrol);
 }
 
 /**

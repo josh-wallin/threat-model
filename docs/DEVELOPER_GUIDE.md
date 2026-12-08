@@ -156,7 +156,7 @@ threat-model/
 | `engagement-models.js` | The four engagement models: `kinetic`, `directed_energy`, `gun`, `patrol`. Each gives the kill probability, the cost per threat, and the per-pass caps. |
 | `simulate.js` | `engineConfig()` and `runSimulation()`: give the engine the active Pk table, doctrine and catalogs. |
 | `prng.js` | The seeded random generator; `window._setSeed()`, `window._getSeed()`. |
-| `catalog.js` | The catalog globals (filled at start-up) and display constants (tier colours, threat labels and icons). |
+| `catalog.js` | The catalog globals (filled at start-up) and display constants (tier colours, threat labels and icons). The tier labels (`TIER_LABELS`) are in `engine.js`, because the engine and the builders need them too. |
 | `ui.js` | `showModal()` (a Promise-based dialog) and `showToast()`. |
 | `builder-common.js` | Shared builder code: catalog loading, the type-ahead search box (`attachTypeAhead()`), file download and read, draft storage. |
 | `blue.js`, `red.js`, `pk.js`, `doctrine.js` | The four builder pages. Each keeps a draft in `localStorage` and exports a file. Each has test hooks (`window._blueState`, `_redBuildExport`, …). |
@@ -167,17 +167,16 @@ threat-model/
 | Script | Status | What it does |
 |---|---|---|
 | `batch-sim.js` (`npm run batch`) | Live | Runs every laydown × attacks file in `data/batch/` in headless Chromium. Writes PDFs, `combined.pdf`, `results.xlsx` and `sim_data.json` to `output/<date>/`. Options `--pk`, `--doctrine`. |
-| `e2e-check.js` (`npm run e2e`) | Live | Browser checks of the tool and the builders (about 190 checks). `--only <section>` runs one section. |
+| `e2e-check.js` (`npm run e2e`) | Live | Browser checks of the tool and the builders (about 210 checks). `--only <section>` runs one section; `--only fixes` checks the December 2026 fixes. |
 | `parity-check.js` (`npm run parity`) | Live | Compares the engine with the legacy engine at git ref `9bded9b` on every batch combination. |
-| `verify-results.js` | Live | Re-runs a batch and checks `results.xlsx` and the reports. |
+| `verify-results.js` | Live | Re-runs a batch and checks `results.xlsx` and the reports. Options `--pk`, `--doctrine` (use the same ones as the batch). Exits 1 when a check fails. |
 | `compare-results.js` | Live | Compares the cell colours of two `results.xlsx` files. |
 | `sync-laydown.js` (`npm run sync-laydown`) | Live | Validates a laydown file (path or Box link) and writes it into `data/defaults.json`. The hourly workflow runs it. |
 | `laydown-docx.py` | Live | Writes a Word document of a laydown file, grouped by country. |
 | `docs-screenshots.js` | Live | Takes the screenshots in `docs/images/` for the user guide. |
-| `merge-laydowns.py` | Occasional | Merges the standalone batch laydowns onto `defaults.json`. |
-| `generate-engagement-defaults.js` (`npm run defaults`) | **One-off — do not run** | Made the first `pk-table.json` and `doctrine.json` from the legacy engine. Running it now overwrites later manual edits. |
-| `apply-reloads.js` | One-off | Wrote chip counts from a spreadsheet into the laydowns. |
-| `add-narratives.js`, `update-narrative-titles.js`, `verify-narratives.js` | One-off | Added narrative pages to a June 2026 batch report. `verify-narratives.js` has fixed paths on the original machine. |
+| `docs-pdf.js` | Live | Makes `docs/USER_GUIDE.pdf` and `docs/DEVELOPER_GUIDE.pdf` from the Markdown guides. |
+| `merge-laydowns.py` | Occasional | Merges the standalone batch laydowns onto `defaults.json`. An entry matches by system and operator. |
+| `archive/` | **Archived — not maintained** | One-off jobs: `generate-engagement-defaults.js` (made the first Pk table and doctrine; running it now overwrites later edits), `apply-reloads.js`, and the June 2026 narrative scripts. `scripts/archive/README.md` describes each one and its known bugs. |
 
 Each script header gives its usage, options, inputs and outputs.
 
@@ -190,6 +189,7 @@ Each script header gives its usage, options, inputs and outputs.
 | `models.test.js` | Each engagement model, and the tier roll. |
 | `runSimulation.test.js` | The engine on mock data: order, magazines, caps, draw logs, overrides, attrition, normalisers. |
 | `realData.test.js` | The shipped data loads cleanly, and worked examples on real data. |
+| `ui.test.js` | `showModal()` with a small fake document: buttons, Escape, and a second dialog while one is open. |
 
 ---
 
@@ -211,8 +211,6 @@ JSON Schemas are in `data/schemas/`.
 | `data.json` | An empty list of scenario targets that the tool still reads (kept for compatibility) | Tool, batch scripts |
 | `batch/laydowns/*.json`, `batch/attacks/*.json` | Inputs of `batch-sim.js`. Attack files can have `narratives` per damage level. `batch/laydowns/standalone/` holds the inputs of `merge-laydowns.py`. | Batch scripts |
 | `sample-attacks.json`, `sample-laydown.json` | Small example files | Batch scripts, people |
-| `emplacements.json` | Empty; not used | — |
-| `attacks.data.js`, `defenses.data.js`, `targets.data.js` | Retired stubs; nothing loads them | — |
 
 The exchange file formats (laydown, attacks, Pk table, doctrine) are in
 the [User Guide, section 2.7](USER_GUIDE.md#27-file-formats).
@@ -311,6 +309,7 @@ Then open <http://localhost:8000/>.
 | `npm run parity` | Engine parity with the legacy engine |
 | `npm run batch` | Batch run of `data/batch/` into `output/` |
 | `node scripts/docs-screenshots.js` | Retake the user-guide screenshots |
+| `node scripts/docs-pdf.js` | Make the PDF copies of the guides (after you change a guide) |
 
 Before you push a change to the engine, the tool or the data, run
 `npm test` and `npm run e2e`. Run `npm run parity` after an engine change.
@@ -351,7 +350,8 @@ table is complete.
 
 **Change the default Pk table or doctrine.** Make the file in the
 builder, export it, and replace `data/pk-table.json` or
-`data/doctrine.json`. Do not run `npm run defaults`.
+`data/doctrine.json`. Do not run the archived
+`scripts/archive/generate-engagement-defaults.js`.
 
 **Change the engine.** Change `js/engine.js` or
 `js/engagement-models.js`, add a unit test, and run `npm test`,
@@ -379,59 +379,29 @@ builder, export it, and replace `data/pk-table.json` or
 
 ## 9. Known issues
 
-These issues were found while the code was commented. None is fixed yet.
+The issues found while the code was commented were fixed in December 2026;
+`npm run e2e -- --only fixes` and the unit tests check the fixes. These
+points are still open, or are kept on purpose:
 
-**Tool (`js/app.js`, `css/style.css`)**
-
-- `simulateQueue()`: after the queue runs, the tool saves the selected
-  target's old view over the result that the queue stored for it. A target
-  that was selected during the run then shows no result (the attack is in
-  the history). Fix: save the target state before the loop, not after.
-- `css/style.css`: the history dialog panel uses `--surface` and
-  `--surface-raised`, and the engagement prose uses `--text-primary` and
-  `--text-muted`. None of these variables is defined, so the history panel
-  is transparent.
-- `importLaydown()`: keeps the old history (its entries refer to the
-  replaced laydown) and does not clear pending CAP moves.
-- `importAttackQueue()`, `_importAttackQueueDirect()`: reset the magazines
-  without `_applyInitialMagazine()`, so an entry with fewer chips than
-  systems starts full.
-- `_restoreSession()`: does not restore `lastSimSnapshotId`; after a page
-  reload the shown attack can be the wrong history entry.
-- "Attack #n" in the history counts reloads; the CAP strip does not.
-- The per-attack "Interceptor Expenditure" table of the report leaves out
-  interceptors drawn from reserve chips (the totals include them).
-- `performGlobalReload()`: asks about later history even when nothing
-  needs a reload.
-- `renderAttackManifest()`: `THREAT_ORDER` has no `drone_jet`.
-- Some CSS rules are unused, and the srbm and mrbm chips have no colour.
-
-**Engine (`js/engine.js`, `js/ui.js`)**
-
-- `attritionArrivals()`: a rate above 100 gives negative arrivals.
-- A misspelled `engagement.model` in `defenses.json` makes the system
-  "Cannot engage" without a warning.
-- `applyEngagement()`: `Math.floor(magazine / shots)` has no small
-  tolerance; with fractional magazines it can engage one threat fewer.
-- `showModal()`: a second call while a dialog is open leaves the first
-  Promise unresolved.
-
-**Builders**
-
-- Pk Builder: on a first visit with no `pk-table.json`, the error message
-  is replaced by a success message.
-- Doctrine Builder: **Clear All** counts locked systems and always says
-  locked systems were kept.
-- Blue Builder: entries with `disabled: true` are kept but not shown.
-- Red Builder: a negative salvo is ignored without a message.
-
-**Scripts**
-
-- `verify-results.js`: exits 0 when checks fail, and can compare the
-  wrong rows if a combination runs no attacks.
-- `generate-engagement-defaults.js`: crashes without `--ref`, and
-  overwrites manual Pk and doctrine edits with it.
-- `merge-laydowns.py`, `apply-reloads.js`: match entries by system only.
-- `e2e-check.js`: the summaries and water sections do not ignore refused
-  map tiles.
-- The narrative scripts duplicate helper code and have fixed paths.
+- **A system switched off at its own location still covers other
+  locations.** The ⊘ on an own card sets `disabled` on the laydown entry,
+  but `_attackDefenses()` uses that flag only for the target's own list,
+  not when the system reaches another target. Decide which behaviour is
+  wanted before you change it.
+- **The committed merged batch laydowns** (`data/batch/laydowns/*_merged.json`)
+  were made by the old `merge-laydowns.py`, which added some U.S.
+  batteries to allied entries of the same system. Run the fixed script
+  again to correct them; batch results then change.
+- **Engine float tolerance.** `applyEngagement()` now adds 1e-9 before it
+  rounds down `magazine / cost`. In rare cases (for example a gun's last
+  burst spread over many threats) this gives one more full engagement than
+  before.
+- `_computeDisplayResults()`: for attacks recorded before draw logs
+  existed, overrides re-run the attack with live random numbers, so two
+  views can differ. Newer attacks replay their recorded draws.
+- `sync-laydown.js`: a change only in the order of entries at a target
+  writes the file with a "0 changes" message.
+- `appTargets` (from `data/data.json`) is loaded but not read.
+- The catalog keeps "hypersonic" labels for a threat type that no platform
+  has yet.
+- The archived scripts keep their bugs; see `scripts/archive/README.md`.

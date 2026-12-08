@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-# Runs in: Python 3 script (standard library only; uses `%-d` in strftime,
-# which works on macOS and Linux but not on Windows).
+# Runs in: Python 3 script (standard library only; works on macOS, Linux and
+# Windows).
 # Status: LIVE tool. Run it by hand to turn a laydown file (data/defaults.json,
 # a Blue Builder export, or an "Export Laydown" file from the tool) into a
 # .docx. scripts/e2e-check.js (section "patrols") also runs it to check that
@@ -49,6 +49,7 @@ Usage:
 
 Display names default to the repo's data files, located relative to this
 script. Unknown target or system ids fall back to a title-cased id and are
+reported on stderr. A quantity that is not a number is shown as given and
 reported on stderr.
 """
 
@@ -154,7 +155,7 @@ def fallback_name(raw_id: str) -> str:
 # Args: entry — a laydown entry.
 # Returns: `chips`, else legacy `reloads`; 1 when missing or not a number;
 #          never below 0; an int when whole, else a float.
-def chips_of(entry: dict) -> int:
+def chips_of(entry: dict) -> 'int | float':
     raw = entry.get('chips', entry.get('reloads'))
     if raw is None or raw == '':
         return 1
@@ -166,11 +167,12 @@ def chips_of(entry: dict) -> int:
     return int(n) if n.is_integer() else n
 
 
-# Formats a number for the document: "3" for 3 or 3.0, "2.5" for 2.5.
+# Formats a number for the document: "3" for 3, 3.0 or "3.0", "2.5" for 2.5.
 # Args: n — an int, a float, or a numeric string.
-# Returns: the text. Raises ValueError for a non-numeric value.
+# Returns: the text. Raises ValueError (or TypeError) for a non-numeric value;
+#          main() catches it for `quantity`.
 def fmt_num(n) -> str:
-    return str(int(n)) if float(n).is_integer() else str(n)
+    return str(int(float(n))) if float(n).is_integer() else str(n)
 
 
 # ── WordprocessingML ──────────────────────────────────────────────────────────
@@ -418,13 +420,14 @@ def main(argv=None) -> int:
         name = args.laydown.stem.replace('_', ' ')
 
     now = _dt.datetime.now()
-    # Local time, for example "14:05, November 3, 2026". %-d (day without a
-    # leading zero) is not supported on Windows.
-    generated_line = f'Generated at: {now.strftime("%H:%M, %B %-d, %Y")}'
+    # Local time, for example "14:05, November 3, 2026". The day has no
+    # leading zero; now.day gives that on all platforms (%-d does not work on Windows).
+    generated_line = f'Generated at: {now.strftime("%H:%M, %B")} {now.day}, {now.year}'
 
     # list(targets) = target ids in targets.json order (dicts keep insertion order).
     patrol_no = patrol_numbers(defaults, list(targets), patrol_systems)
     unknown_targets, unknown_systems = [], []
+    bad_quantities = []   # (target id, entry number, value) of each non-numeric quantity
     by_country = {}   # country → [(location, lines)], insertion order = first occurrence
     for target_id, entries in defaults.items():
         if not isinstance(entries, list) or not entries:
@@ -451,8 +454,14 @@ def main(argv=None) -> int:
                 sys_name = f'{sys_name} #{patrol_no[(target_id, i)]}'
             operator = e.get('operator') or ''
             qty = e.get('quantity', 1)
+            try:
+                qty_text = fmt_num(qty)
+            except (TypeError, ValueError):
+                # Not a number: show it as given and warn after the document is written.
+                qty_text = str(qty)
+                bad_quantities.append((target_id, i + 1, qty))
             label = f'{sys_name} ({operator})' if operator else sys_name
-            lines.append(f'{label} -- Quantity: {fmt_num(qty)}, Chips: {fmt_num(chips_of(e))}')
+            lines.append(f'{label} -- Quantity: {qty_text}, Chips: {fmt_num(chips_of(e))}')
         if lines:
             by_country.setdefault(country, []).append((loc, lines))
 
@@ -468,13 +477,15 @@ def main(argv=None) -> int:
     out_path = out_dir / f'{safe_filename(name)}_{now.strftime("%Y-%m-%d_%H%M")}.docx'
 
     document_xml = build_document_xml(name.upper(), generated_line, groups)
-    # utcnow() gives a naive UTC time for core.xml (deprecated from Python 3.12; still works).
-    write_docx(out_path, document_xml, name, _dt.datetime.utcnow())
+    # The creation time in core.xml is in UTC (a time-zone-aware value).
+    write_docx(out_path, document_xml, name, _dt.datetime.now(_dt.timezone.utc))
 
     for t in sorted(set(unknown_targets)):
         print(f'[laydown-docx] Unknown target id "{t}" — used "{fallback_name(t)}"', file=sys.stderr)
     for s in sorted(set(unknown_systems)):
         print(f'[laydown-docx] Unknown system id "{s}" — used "{fallback_name(s)}"', file=sys.stderr)
+    for t, n, q in bad_quantities:
+        print(f'[laydown-docx] {t} entry {n}: quantity {q!r} is not a number — shown as given', file=sys.stderr)
     print(f'[laydown-docx] {n_locations} location(s) in {len(groups)} country group(s) → {out_path}')
     return 0
 

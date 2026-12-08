@@ -208,12 +208,12 @@ function buildColumn(index) {
 
   // Enter in Salvo adds the platform, then the row clears for the next one.
   // addFromRow(): the "Add" button and Enter in Salvo. Shows an error toast
-  // when no platform is chosen or the salvo is empty or 0.
+  // when no platform is chosen or the salvo is empty, 0 or negative.
   const addFromRow = () => {
     const platformId = platformTA.value();
     const qty        = parseInt(qtyInput.value, 10) || 0;
     if (!platformId) { showToast('Please choose a platform.', true); platformTA.focus(); return; }
-    if (!qty)        { showToast('Please enter a quantity.', true);  return; }
+    if (qty < 1)     { showToast('Please enter a quantity.', true);  return; }
     addPlatform(index, platformId, qty);
     platformTA.clear();
     platformTA.focus();

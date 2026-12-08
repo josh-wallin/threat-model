@@ -15,7 +15,7 @@
  *   • 3-level bookmarks matching the reformatted titles
  *
  * Usage:
- *   node scripts/update-narrative-titles.js <output-dir> <damage-levels.xlsx>
+ *   node scripts/archive/update-narrative-titles.js <output-dir> <damage-levels.xlsx>
  *
  * <output-dir> must contain the individual PDFs and sim_data.json produced by
  * batch-sim.js.  <damage-levels.xlsx> is the colored results spreadsheet.
@@ -38,7 +38,7 @@
  * chromium) and the `unzip` command.
  *
  * Status: ONE-OFF report step (June 2026 batch report). It is not part of the
- * normal workflow. It replaces scripts/add-narratives.js. The attack names,
+ * normal workflow. It replaces scripts/archive/add-narratives.js. The attack names,
  * column names and tracked systems are fixed to the five June 2026
  * strategies; a new report with other files needs new mappings.
  */
@@ -56,7 +56,7 @@ import XLSXModule                           from 'xlsx';
 const XLSX = XLSXModule;   // xlsx is a CommonJS package: use its default export
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const ROOT      = path.join(__dirname, '..');
+const ROOT      = path.join(__dirname, '..', '..');   // the file is in scripts/archive/
 
 // ── Tracked interceptor systems ───────────────────────────────────────────────
 // Only these systems appear in the "Interceptors Expended" tables, in this order.
@@ -747,7 +747,7 @@ function addOutlines(pdfDoc, groups) {
 async function main() {
   const [,, outDir, xlsxPath] = process.argv;
   if (!outDir || !xlsxPath) {
-    console.error('Usage: node scripts/update-narrative-titles.js <output-dir> <damage-levels.xlsx>');
+    console.error('Usage: node scripts/archive/update-narrative-titles.js <output-dir> <damage-levels.xlsx>');
     process.exit(1);
   }
   if (!existsSync(outDir))   { console.error('Output dir not found:', outDir);  process.exit(1); }

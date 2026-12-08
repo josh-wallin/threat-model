@@ -72,7 +72,7 @@ function persistPk() {
  * Loads the saved draft from localStorage into pkName and pkTable.
  * The table is normalized against the current catalogs, so a system or
  * platform that left the catalog is dropped and a new one gets pk 0.
- * Normalization warnings are not shown.
+ * Normalization warnings go to the console.
  *
  * @returns {boolean} true if a saved draft existed, false if not
  */
@@ -80,7 +80,9 @@ function restorePk() {
   const s = loadBuilderState(PK_STORAGE_KEY_BUILDER);
   if (!s || !s.table || typeof s.table !== 'object') return false;
   pkName  = typeof s.name === 'string' ? s.name : '';
-  pkTable = normalizePkTable(s.table, DEFENSE_CATALOG, PLATFORM_CATALOG).table;
+  const { table, warnings } = normalizePkTable(s.table, DEFENSE_CATALOG, PLATFORM_CATALOG);
+  pkTable = table;
+  if (warnings.length) console.warn('[pk] restorePk warnings:', warnings);
   return true;
 }
 
@@ -388,17 +390,20 @@ function applyPkData(data) {
 
 /**
  * Asks the user to confirm before the draft is replaced. Does not ask when
- * no cell has pk > 0 (nothing to lose).
+ * no cell has pk > 0 and every tier multiplier is 1 (nothing to lose).
+ * The name is not checked: Load Default Table keeps it, and Import changes
+ * it only when the file has a name.
  *
  * @param {string} actionLabel  action name for the modal title, e.g. 'Import Pk Table'
  * @returns {Promise<boolean>} true to continue, false if the user cancels
  */
 async function confirmReplaceIfNeeded(actionLabel) {
   const { n } = countEngageable();
-  if (n === 0) return true;
+  const tiersChanged = Object.values(pkTable.tiers).some(v => v !== 1);
+  if (n === 0 && !tiersChanged) return true;
   return showModal({
     title:   `${actionLabel}?`,
-    message: `This will replace every cell in the current draft (${n} engageable pairings). Continue?`,
+    message: `This will replace every cell and the tier multipliers in the current draft (${n} engageable pairings). Continue?`,
     buttons: [
       { label: 'Continue', value: true,  style: 'danger'    },
       { label: 'Cancel',   value: false, style: 'secondary' }
@@ -609,7 +614,8 @@ function wirePkEvents() {
  * Starts the page on DOMContentLoaded. Order: load the catalogs, load the
  * default doctrine for row order and shading, restore the saved draft (or
  * load data/pk-table.json on a first visit), render, then attach the events.
- * If the defaults do not load on a first visit, the draft starts with every
+ * On a first visit it shows the result toast with the warning count. If the
+ * defaults do not load, the error toast stays and the draft starts with every
  * cell at pk 0.
  *
  * Returns nothing (Promise<void>). Sets pkTable, pkName and
@@ -627,17 +633,18 @@ async function initPk() {
   }
 
   const hadDraft = restorePk();
+  let defaultWarnings = null;   // first visit: warnings of data/pk-table.json, or null if it did not load
   if (!hadDraft) {
-    const warnings = await fetchDefaultsIntoDraft();
-    if (warnings === null) pkTable = normalizePkTable({}, DEFENSE_CATALOG, PLATFORM_CATALOG).table;
-    else if (warnings.length) console.warn('[pk] initPk warnings:', warnings);
+    defaultWarnings = await fetchDefaultsIntoDraft();
+    if (defaultWarnings === null) pkTable = normalizePkTable({}, DEFENSE_CATALOG, PLATFORM_CATALOG).table;
     persistPk();
   }
   document.getElementById('pk-name').value = pkName;
   renderTiers();
   renderAll();
   wirePkEvents();
-  if (!hadDraft) finishPkToast('Default Pk table loaded', [], '[pk] initPk');
+  // If the load failed, fetchDefaultsIntoDraft() showed an error toast. Do not replace it.
+  if (defaultWarnings !== null) finishPkToast('Default Pk table loaded', defaultWarnings, '[pk] initPk');
 
   // Automation hooks (used by the Playwright checks in scripts/e2e-check.js)
   // _pkState(): a deep copy of { name, table }, so a test cannot mutate the draft.

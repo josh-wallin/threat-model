@@ -45,9 +45,10 @@
 /** The threat types the engine knows. A doctrine's typeOrder is a subset. */
 const THREAT_TYPES = ['mrbm', 'srbm', 'cruise_missile', 'drone_jet', 'drone', 'fpv'];
 
-// Tier number → display name, for buildDefenseCatalog(). js/catalog.js holds
-// the same text as TIER_LABELS for the pages; keep the two in step.
-const _TIER_LABELS = {
+// Tier number → display name. This is the only copy. buildDefenseCatalog()
+// uses it (also in Node), and the pages read it as the global TIER_LABELS:
+// every page loads this file before js/catalog.js and the page scripts.
+const TIER_LABELS = {
   1: 'Exo-Atmospheric',
   2: 'Upper Endo-Atmospheric',
   3: 'Mid-Range SAM',
@@ -87,6 +88,14 @@ function inferTier(range_km) {
  * models); defaultBatteries = batteries (1); engagement = the `engagement`
  * block ({ model: 'kinetic' }); range_km (0). `type` is always 'SAM' and
  * `country` is always '' (the operator comes from the laydown entry).
+ * `description` is "Range: N km", or "Range: not set" when range_km is
+ * missing or not a number.
+ *
+ * Unknown model check: when the global ENGAGEMENT_MODELS exists (the tool
+ * page and Node), an `engagement.model` that is not one of its keys gives one
+ * console.warn per model name in each call. The engine treats such a system
+ * as "Cannot engage". The builder pages do not load the models, so the check
+ * does not run there. The return value does not change.
  *
  * @param {Array<object>} systems  defenses.json `systems`
  * @returns {Object<string, object>} catalog entries keyed by system id; a
@@ -94,7 +103,18 @@ function inferTier(range_km) {
  */
 function buildDefenseCatalog(systems) {
   const catalog = {};
+  // Model names known in this context, or null when the models are not loaded.
+  const knownModels = typeof ENGAGEMENT_MODELS !== 'undefined' && ENGAGEMENT_MODELS ? ENGAGEMENT_MODELS : null;
+  // Unknown model names already reported in this call (one warning per name).
+  const reported = new Set();
   for (const sys of systems) {
+    // A missing or empty model means kinetic (see runSimulationCore), so only
+    // a model name that is set is checked.
+    const modelName = sys.engagement?.model;
+    if (knownModels && modelName && !Object.prototype.hasOwnProperty.call(knownModels, modelName) && !reported.has(modelName)) {
+      reported.add(modelName);
+      console.warn(`[catalog] Unknown engagement model "${modelName}" (system "${sys.id}") in defenses.json — the system cannot engage`);
+    }
     // An explicit `tier` in defenses.json overrides the range-based default
     // (used to place the F-15 patrols in the upper endo-atmospheric tier).
     const tier = Number.isInteger(sys.tier) ? sys.tier : inferTier(sys.range_km);
@@ -103,7 +123,7 @@ function buildDefenseCatalog(systems) {
       name:                 sys.name,
       shortName:            sys.name,
       tier,
-      tierLabel:            _TIER_LABELS[tier] || 'Unknown',
+      tierLabel:            TIER_LABELS[tier] || 'Unknown',
       type:                 'SAM',
       country:              '',
       range_km:             sys.range_km || 0,
@@ -112,7 +132,7 @@ function buildDefenseCatalog(systems) {
       threatRangeOverrides: sys.threat_range_overrides || {},
       magazinePerBattery:   sys.armament?.standard_loadout || 0,
       engagement:           sys.engagement || { model: 'kinetic' },
-      description:          `Range: ${sys.range_km} km`
+      description:          Number.isFinite(sys.range_km) ? `Range: ${sys.range_km} km` : 'Range: not set'
     };
   }
   return catalog;
@@ -330,10 +350,15 @@ function rollTier(tiers, rng) {
  * shot roll, both decided before this call.
  *
  * Magazine arithmetic:
- *   engaged = min(count, floor(magazine / shotsPerThreat))   (no epsilon)
- *   used    = engaged × shotsPerThreat, or the whole magazine after a partial
+ *   engaged = min(count, floor(magazine / shotsPerThreat + 1e-9))
+ *   used    = min(magazine, engaged × shotsPerThreat), or the whole magazine
+ *             after a partial
  *   killed  = round(engaged × P [+ partial P])               (Math.round: .5 up)
  * killed ≤ engaged ≤ count, because P ≤ 1 for every model.
+ * The + 1e-9 (as in forcedResult) stops a float error from losing one
+ * engagement (for example 0.3 / 0.1 computes 2.9999999999999996, not 3).
+ * The min() keeps that last engagement from spending more than the magazine,
+ * so magazineRemaining is never below 0.
  */
 function applyEngagement(count, P, magazine, shotsPerThreat, partialP = null) {
   if (count <= 0) return { killed: 0, survived: 0, engaged: 0, interceptorsUsed: 0, magazineRemaining: magazine, note: null, partial: null };
@@ -350,10 +375,13 @@ function applyEngagement(count, P, magazine, shotsPerThreat, partialP = null) {
     return { killed: 0, survived: count, engaged: 0, interceptorsUsed: 0, magazineRemaining: 0, note: 'Magazine exhausted', partial: null };
   }
 
-  const maxEngageable = Math.max(0, Math.floor(magazine / shotsPerThreat));
+  // + 1e-9: a float error must not lose one engagement (see the doc comment).
+  const maxEngageable = Math.max(0, Math.floor(magazine / shotsPerThreat + 1e-9));
   let engaged  = Math.min(count, maxEngageable);
   let expected = engaged * P;
-  let used     = engaged * shotsPerThreat;
+  // min(): with the tolerance, engaged × shotsPerThreat can be a float error
+  // above the magazine; spend at most the magazine.
+  let used     = Math.min(magazine, engaged * shotsPerThreat);
   let partial  = null;
 
   // Leftover rounds that cannot afford a full engagement still go at one
@@ -470,16 +498,19 @@ function createDrawLog({ log = {}, seed = '', fresh = null } = {}) {
  * Example: 250 at 5 % → ceil(237.5) = 238 arrive; 10 at 5 % → ceil(9.5) = 10.
  * The −1e-9 stops a float error from rounding an exact whole number up
  * (for example 125 at 65.6 % computes 43.00000000000001: 43 arrive, not 44).
- * No upper limit is applied: pct = 100 gives 0 (as −0), and pct > 100 gives
- * a negative count.
+ * pct is clamped to 100: pct = 100 or more gives 0 arrivals. The result is
+ * never below 0 and is +0, not −0.
  *
  * @param {number} count  platforms launched
- * @param {number} pct    percent lost (0–100); missing, 0, negative or NaN = no loss
- * @returns {number} platforms that arrive at the first layer
+ * @param {number} pct    percent lost (0–100; above 100 counts as 100);
+ *                        missing, 0, negative or NaN = no loss
+ * @returns {number} platforms that arrive at the first layer (≥ 0)
  */
 function attritionArrivals(count, pct) {
   if (!(pct > 0)) return count;
-  return Math.min(count, Math.ceil(count * (100 - pct) / 100 - 1e-9));
+  const p = Math.min(100, pct);
+  // Math.max(0, …) removes a negative count and turns −0 into +0.
+  return Math.max(0, Math.min(count, Math.ceil(count * (100 - p) / 100 - 1e-9)));
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -641,6 +672,9 @@ function forcedResult(ov, { remaining, magazine, reserve = 0, P, shotsPerThreat,
  *              `incoming` sets how many threats reach the entry, whatever
  *              the layers before it left: the difference is added (or
  *              removed) at that layer, and earlier layers keep their results.
+ *              An `incoming` on an entry that the pass cannot reach (its
+ *              system is not in the engage list, or the entry is excluded or
+ *              limited to other types) has no effect.
  *              A disengaged entry does not fire. `killed` forces the kills
  *              (capped at the threats it faces; for overrides saved without
  *              it, threats − `survived`). `used` sets the interceptors spent
@@ -679,7 +713,8 @@ function forcedResult(ov, { remaining, magazine, reserve = 0, P, shotsPerThreat,
  *   pkTier     null when all tier multipliers are 1.0 (no roll)
  *   shotsPerEngagementTier  'elevated' / 'standard' only after a shot roll
  *   interceptorsUsed  magazineAtStart − magazineRemaining + reserve drawn;
- *              may be fractional (THAAD 1.5)
+ *              may be fractional (THAAD 1.5); never below 0 (a negative
+ *              start magazine gives 0, not a negative use)
  *   partialShots, partialP  only on records of entries that can engage (pk > 0)
  *   movedFrom         only for a moved CAP (def.movedFrom)
  *   incomingFrom      only when an `incoming` override applied: the count before it
@@ -767,9 +802,20 @@ function runSimulationCore(attackManifest, defenses, initialMagazineState = {}, 
       const engagements = [];
       // Overrides for this platform group, keyed by deployed entry id.
       const platOv  = overrides?.[threatType]?.[group.platformId] || {};
+      // True when entry `e` takes part in this pass: it is not excluded and
+      // not limited (restrictToThreatTypes) to other types. The system must
+      // also be in the engage list (checked by the callers).
+      const inPass = e =>
+        !isExcluded(excludedByThreatType, threatType, group.platformId, e.def.id) &&
+        (!e.def.restrictToThreatTypes || e.def.restrictToThreatTypes.includes(threatType));
+      const engageList = doctrine.engage[threatType] || [];
       // Entries still to come that have threats set to reach them: the run
-      // goes on to them even when the layers before leave nothing.
-      const pending = new Set(Object.keys(platOv).filter(id => platOv[id]?.incoming != null && deployed[id]));
+      // goes on to them even when the layers before leave nothing. Only
+      // entries that this pass can reach are kept, so an override on any
+      // other entry does not stop the early end of the loop.
+      const pending = new Set(Object.keys(platOv).filter(id =>
+        platOv[id]?.incoming != null && deployed[id] &&
+        engageList.includes(deployed[id].def.system) && inPass(deployed[id])));
       // Applies an `incoming` override for entry `id`, if any: sets
       // `remaining` to the rounded count (min 0) and adds the difference to
       // `added`. Returns the count before the change, or null with no override.
@@ -785,18 +831,14 @@ function runSimulationCore(attackManifest, defenses, initialMagazineState = {}, 
 
       // Systems engage in doctrine order (outermost first). Stop when no
       // threats are left and no later entry has an `incoming` override.
-      for (const systemId of doctrine.engage[threatType] || []) {
+      for (const systemId of engageList) {
         if (remaining <= 0 && pending.size === 0) break;
         const catalog = defenseCatalog[systemId];
         if (!catalog) continue;
 
         // Deployed entries of this system, in `defenses` order, that are not
         // excluded and not limited (restrictToThreatTypes) to other types.
-        const entries = Object.values(deployed).filter(e =>
-          e.def.system === systemId &&
-          !isExcluded(excludedByThreatType, threatType, group.platformId, e.def.id) &&
-          (!e.def.restrictToThreatTypes || e.def.restrictToThreatTypes.includes(threatType))
-        );
+        const entries = Object.values(deployed).filter(e => e.def.system === systemId && inPass(e));
         if (entries.length === 0) continue;
         if (remaining <= 0 && !entries.some(e => pending.has(e.def.id))) continue;
 
@@ -943,7 +985,9 @@ function runSimulationCore(attackManifest, defenses, initialMagazineState = {}, 
             shotsPerEngagement:     shotsPerThreat,
             shotsPerEngagementTier: shotsTier,
             magazineAtStart:        magazineBefore,
-            interceptorsUsed:       magazineBefore - e.magazineRemaining + (result.fromReserve || 0),
+            // Clamped at 0: a negative start magazine becomes 0 remaining
+            // (applyEngagement), which would otherwise give a negative use.
+            interceptorsUsed:       Math.max(0, magazineBefore - e.magazineRemaining + (result.fromReserve || 0)),
             magazineRemaining:      e.magazineRemaining,
             ...reserveFields(reserveBefore, result),
             partialShots:           result.partial ? result.partial.shots : 0,
@@ -994,7 +1038,7 @@ function allEngagements(results) {
 
 // Node.js export shim — a no-op in the browser. Node callers run the file
 // with a `module` object (see tests/setup.js), so the functions are exported.
-// _hashUniform and _TIER_LABELS are not exported.
+// _hashUniform and TIER_LABELS are not exported.
 if (typeof module !== 'undefined' && module.exports) {
   module.exports = {
     THREAT_TYPES,

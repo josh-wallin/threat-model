@@ -82,23 +82,25 @@ function isLocked(systemId) { return (doctrine.locked || []).includes(systemId);
 /**
  * After any reorder of `list`, put every locked system back at the index it
  * held in `before`, so other cards can move around it but never displace it.
- * Locked systems are restored one at a time, in doctrine.locked order.
+ * All locked systems of the column come out first. Then they go back in
+ * ascending order of their old index, so each one lands at its own index
+ * and a later insert does not push an earlier one.
  *
  * @param {string[]} list    the column's system ids after the move (mutated)
  * @param {string[]} before  a copy of the column's ids before the move
  * @returns {string[]} the same `list`
  */
 function enforceLocked(list, before) {
-  for (const id of doctrine.locked || []) {
-    const was = before.indexOf(id);
-    if (was < 0) continue;
+  const pinned = (doctrine.locked || [])
+    .map(id => ({ id, was: before.indexOf(id) }))
+    .filter(p => p.was >= 0)
+    .sort((a, b) => a.was - b.was);
+  for (const { id } of pinned) {
     const now = list.indexOf(id);
-    if (now === was) continue;
-    // Take the id out, then put it back at its old index (or at the end if
-    // the list is now shorter).
     if (now >= 0) list.splice(now, 1);
-    list.splice(Math.min(was, list.length), 0, id);
   }
+  // Put each id back at its old index (or at the end if the list is now shorter).
+  for (const { id, was } of pinned) list.splice(Math.min(was, list.length), 0, id);
   return list;
 }
 
@@ -150,6 +152,15 @@ function systemsFor(type) { return doctrine.engage[type] || []; }
  */
 function totalEntries() {
   return doctrine.typeOrder.reduce((n, t) => n + systemsFor(t).length, 0);
+}
+
+/**
+ * Counts the entries of locked systems in the draft (Clear All keeps them).
+ *
+ * @returns {number} locked entries over all threat types
+ */
+function lockedEntries() {
+  return doctrine.typeOrder.reduce((n, t) => n + systemsFor(t).filter(isLocked).length, 0);
 }
 
 /**
@@ -827,16 +838,19 @@ function finishImportToast(prefix, warnings, logTag) {
 /**
  * Click handler of "Clear All": after a confirmation, removes every unlocked
  * system from every threat type. Locked systems stay. The processing order
- * and the name do not change.
+ * and the name do not change. When only locked entries (or no entries) are
+ * in the draft, it shows "Nothing to clear." and asks nothing.
  *
  * Returns nothing (Promise<void>). Replaces each engage list, saves the
- * draft, re-renders the board and shows a toast.
+ * draft, re-renders the board and shows a toast. The toast tells that
+ * locked systems are kept only when some locked entries stay listed.
  */
 async function clearAll() {
-  if (totalEntries() === 0) { showToast('Nothing to clear.'); return; }
+  const removable = totalEntries() - lockedEntries();
+  if (removable === 0) { showToast('Nothing to clear.'); return; }
   const ok = await showModal({
     title:   'Clear All?',
-    message: `Remove all ${entriesLabel(totalEntries())} from every threat type in this draft?`,
+    message: `Remove all ${entriesLabel(removable)} from every threat type in this draft?`,
     buttons: [
       { label: 'Clear',  value: true,  style: 'danger'    },
       { label: 'Cancel', value: false, style: 'secondary' }
@@ -846,7 +860,7 @@ async function clearAll() {
   for (const t of doctrine.typeOrder) doctrine.engage[t] = systemsFor(t).filter(isLocked);   // locked systems stay
   persistDoctrine();
   renderAll();
-  showToast(doctrine.locked?.length ? 'Draft cleared — locked systems kept.' : 'Draft cleared.');
+  showToast(lockedEntries() > 0 ? 'Draft cleared — locked systems kept.' : 'Draft cleared.');
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
