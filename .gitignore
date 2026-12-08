@@ -19,3 +19,6 @@ node_modules/
 
 # Batch runner output (generated PDFs)
 output/
+
+# Python bytecode (scripts/laydown-docx.py run by the e2e checks)
+__pycache__/
