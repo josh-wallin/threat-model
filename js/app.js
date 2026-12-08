@@ -59,12 +59,14 @@ const DOCTRINE_STORAGE_KEY = 'threatmodel_doctrine_v1';  // imported doctrine ov
 // CARTO stopped serving its raster basemaps without an API key (Sept 2026).
 // Request a free key at https://carto.com/basemaps/apikey/ (no account needed;
 // 5M tiles/month non-commercial) and paste it here. Restrict the key to
-// jwallin-cnas.github.io (plus localhost / 127.0.0.1 for local testing).
+// josh-wallin.github.io (plus localhost / 127.0.0.1 for local testing).
+// The key was replaced in December 2026, when the repository moved from
+// jwallin-cnas to josh-wallin (the old key allowed only the old address).
 // The minimap falls back to Esri's World Dark Gray basemap (no key needed)
 // when the key is empty, or automatically when CARTO rejects the key for the
 // current origin — e.g. when running from localhost, which the key's website
 // restriction does not cover.
-const CARTO_API_KEY = 'cb1_4bua_1_4f879cb3d8b58a26049a60a9';
+const CARTO_API_KEY = 'cb1_5n51_1_2c500cb3b2a1f85e00480633';
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Application state
