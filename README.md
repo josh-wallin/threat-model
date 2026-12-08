@@ -15,6 +15,10 @@ and how many threats get through.
   tests, and known issues.
 - **Engagement model:** [docs/ENGAGEMENT.md](docs/ENGAGEMENT.md): the
   engagement mathematics, Pk table, doctrine, overrides and replays.
+- **Handoff:** [docs/HANDOFF.md](docs/HANDOFF.md): design decisions, data
+  sources, history and open issues for maintainers.
+  [CLAUDE.md](CLAUDE.md) holds the working rules that Claude Code loads in
+  every session.
 
 ![The Strike Assessment Tool](docs/images/tool-overview.png)
 

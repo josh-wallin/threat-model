@@ -379,6 +379,9 @@ builder, export it, and replace `data/pk-table.json` or
 
 ## 9. Known issues
 
+[HANDOFF.md, section 11](HANDOFF.md#11-known-issues-and-open-decisions)
+has the full list of open issues and decisions, including data questions.
+
 The issues found while the code was commented were fixed in December 2026;
 `npm run e2e -- --only fixes` and the unit tests check the fixes. These
 points are still open, or are kept on purpose:
