@@ -6,26 +6,43 @@
  *   • #modal-overlay / #modal-title / #modal-body / #modal-footer markup
  *   • .modal-* and .toast CSS in css/style.css
  * Must be loaded before any script that calls showModal() or showToast().
+ *
+ * Runs in the browser. Loaded by index.html (the tool) and by the four
+ * builder pages: blue/, red/, pk/ and doctrine/index.html.
+ *
+ * Globals defined: showModal(), _resolveModal(), showToast(), and the module
+ * state _modalResolve. This file adds no ESC-key handler: each page script
+ * (app.js, blue.js, red.js, pk.js, doctrine.js) adds a keydown listener that
+ * calls _resolveModal(false) on Escape while the modal is open.
  */
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Modal dialog
 // ─────────────────────────────────────────────────────────────────────────────
 
+// The resolve function of the open modal's Promise, or null when no modal is
+// open. Only one modal exists: a second showModal() call replaces this value,
+// and the first Promise then never resolves.
 let _modalResolve = null;
 
 /**
  * Show a blocking in-page modal dialog.
+ * "Blocking" means the overlay covers the page; the call itself returns at once.
  *
  * @param {object}   config
  * @param {string}   config.title    — Dialog heading
- * @param {string}   config.message  — Body text (plain text; no HTML)
- * @param {Array}    config.buttons  — Button descriptors, rendered left-to-right.
+ * @param {string}   [config.message] — Body text (plain text; no HTML)
+ * @param {string}   [config.html]   — Body HTML. When given, it is used instead of
+ *                                     `message` and set with innerHTML, so the
+ *                                     caller must escape any user text in it.
+ * @param {Array}    [config.buttons] — Button descriptors, rendered left-to-right.
  *                                     Each: { label, value, style }
  *                                     style: 'primary' | 'secondary' | 'danger'
  *                                     Defaults to a single OK button.
  * @returns {Promise<any>}  Resolves with the `value` of the button clicked,
  *                          or false if dismissed via the ESC key.
+ *                          Side effects: fills #modal-title, #modal-body and
+ *                          #modal-footer, and shows #modal-overlay.
  *
  * Usage:
  *   const ok = await showModal({
@@ -68,6 +85,13 @@ function showModal({ title, message, html: htmlBody, buttons = [{ label: 'OK', v
   });
 }
 
+/**
+ * Closes the modal and resolves its Promise with the given value.
+ * Called by the modal buttons and by each page's Escape-key handler.
+ *
+ * @param {*} value  the value that showModal() resolves with
+ * Returns nothing. Hides #modal-overlay and clears _modalResolve.
+ */
 function _resolveModal(value) {
   document.getElementById('modal-overlay').classList.add('hidden');
   if (_modalResolve) {
@@ -80,7 +104,16 @@ function _resolveModal(value) {
 // Toast notification
 // ─────────────────────────────────────────────────────────────────────────────
 
+/**
+ * Shows a short message at the bottom of the page for about 2.5 seconds.
+ * A new toast replaces the one on screen.
+ *
+ * @param {string}  message            plain text (set with textContent)
+ * @param {boolean} [isError=false]    true adds the .toast-error style (red text)
+ * Returns nothing. Adds a #toast element to <body> and removes it later.
+ */
 function showToast(message, isError = false) {
+  // Only one toast at a time: remove the previous one at once.
   const existing = document.getElementById('toast');
   if (existing) existing.remove();
 
@@ -90,6 +123,9 @@ function showToast(message, isError = false) {
   toast.textContent = message;
   document.body.appendChild(toast);
 
+  // Add .toast-show one tick after insertion so the CSS transition runs.
+  // After 2500 ms, remove the class (fade out), then the element 300 ms later.
+  // A replaced toast's timers still run; they act only on the removed element.
   setTimeout(() => toast.classList.add('toast-show'), 10);
   setTimeout(() => {
     toast.classList.remove('toast-show');

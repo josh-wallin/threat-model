@@ -9,9 +9,27 @@
  *
  * Usage:
  *   node scripts/add-narratives.js <output-dir> <damage-levels.xlsx>
+ * No npm script runs it. No options.
+ *
+ * Inputs:
+ *   <output-dir>  a batch run folder from scripts/batch-sim.js (npm run batch):
+ *                 title__<laydown>__<attack>.pdf and <laydown>__<attack>.pdf
+ *   <damage-levels.xlsx>  first sheet: column A = "<laydown file stem> / <attack name>",
+ *                 one column per target (COLUMN_TO_TARGET); the cell FILL
+ *                 COLOR gives the damage level (ARGB_TO_LEVEL)
+ *   data/batch/attacks/strategy_*.json  — `attacks[].narratives[level]` text
+ *   data/batch/laydowns/strategy_*_merged.json  — laydown display names
  *
  * Output:
  *   <output-dir>/combined_with_narratives.pdf
+ *
+ * Runs in: Node script. Needs Playwright Chromium (npx playwright install
+ * chromium) and the `unzip` command.
+ *
+ * Status: ONE-OFF report step (June 2026 batch report). It is not part of the
+ * normal workflow. scripts/update-narrative-titles.js replaces it and makes
+ * the updated report (combined_with_narratives_update.pdf). The file names,
+ * column names and attack names are fixed to the five June 2026 strategies.
  */
 
 import { execSync }                         from 'child_process';
@@ -24,7 +42,7 @@ import { chromium }                         from 'playwright';
 import { PDFDocument, PDFName,
          PDFString, PDFNumber }             from 'pdf-lib';
 import XLSXModule                           from 'xlsx';
-const XLSX = XLSXModule;
+const XLSX = XLSXModule;   // xlsx is a CommonJS package: use its default export
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT      = path.join(__dirname, '..');
@@ -102,8 +120,19 @@ const TARGET_DISPLAY = {
 // xlsx's cellStyles option does not surface fill colors for this file format,
 // so we unzip the xlsx and parse styles.xml + sheet1.xml directly.
 
+/**
+ * Reads the damage level of every colored cell on the first worksheet.
+ * Chain: cell style index (s="…") → cellXfs entry → fillId → fill fgColor ARGB → level.
+ * Only the four ARGB colors in ARGB_TO_LEVEL count; theme or indexed colors
+ * are not read.
+ *
+ * @param {string} xlsxPath  path to the damage-levels workbook
+ * @returns {Map<string, string>} cell address ("B2") → level ("None", "Mild",
+ *   "Moderate" or "Severe")
+ */
 function extractCellLevels(xlsxPath) {
   const tmpDir = mkdtempSync(path.join(tmpdir(), 'add-narratives-'));
+  // Extracts to a new temporary folder; the folder is not deleted afterwards.
   execSync(`unzip -o "${xlsxPath}" -d "${tmpDir}"`, { stdio: 'ignore' });
 
   const stylesXml = readFileSync(path.join(tmpDir, 'xl', 'styles.xml'), 'utf8');
@@ -133,7 +162,8 @@ function extractCellLevels(xlsxPath) {
     path.join(tmpDir, 'xl', 'worksheets', 'sheet1.xml'), 'utf8'
   );
   const cellLevels = new Map(); // "B2" → "Moderate"
-  const cellRe = /<c\b[^>]*\br="([A-Z]+\d+)"[^>]*\bs="(\d+)"[^>]*>/g;
+  // Matches a <c …> start tag with r="<address>" and, after it, s="<style index>".
+  const cellRe =/<c\b[^>]*\br="([A-Z]+\d+)"[^>]*\bs="(\d+)"[^>]*>/g;
   let cm;
   while ((cm = cellRe.exec(sheetXml)) !== null) {
     const argb  = fills[xfs[parseInt(cm[2], 10)]];
@@ -146,7 +176,14 @@ function extractCellLevels(xlsxPath) {
 
 // ── Spreadsheet column index (0-based) → letter string ───────────────────────
 
+/**
+ * Converts a 0-based column index to spreadsheet letters (0 → A, 25 → Z, 26 → AA).
+ *
+ * @param {number} idx  0-based column index
+ * @returns {string} the column letters
+ */
 function colLetters(idx) {
+  // Bijective base 26: there is no zero digit, so subtract 1 before each step.
   let n = idx + 1, result = '';
   while (n > 0) {
     const rem = (n - 1) % 26;
@@ -158,6 +195,16 @@ function colLetters(idx) {
 
 // ── Narrative HTML page ───────────────────────────────────────────────────────
 
+/**
+ * Builds the HTML of the narrative page(s) for one laydown × attack pair.
+ * Text is inserted without HTML escaping.
+ *
+ * @param {string} laydownName  laydown display name (heading)
+ * @param {string} attackName   attack name (heading)
+ * @param {Array<{displayName: string, level: string, text: string}>} items
+ *   one block per target, in attack-file order
+ * @returns {string} a full HTML document, letter size, for Chromium to print
+ */
 function buildNarrativeHtml(laydownName, attackName, items) {
   const sections = items.map(({ displayName, level, text }) => `
     <div class="tgt">
@@ -194,10 +241,22 @@ function buildNarrativeHtml(laydownName, attackName, items) {
 // ── PDF bookmark tree ─────────────────────────────────────────────────────────
 // groups: [{ laydownName, attacks: [{ attackName, titlePageIdx, narrativePageIdx }] }]
 
+/**
+ * Adds a 3-level bookmark tree (laydown > attack > "Damage Narratives") to
+ * the PDF and opens the PDF with the bookmarks panel shown.
+ * pdf-lib has no outline API, so the outline dictionaries (Title, Parent,
+ * First, Last, Prev, Next, Count, Dest) are built by hand.
+ * Every group must have at least one attack, and every page index must exist.
+ *
+ * @param {PDFDocument} pdfDoc  the combined document; changed in place
+ * @param {Array} groups        see the shape above
+ * Returns nothing. Sets /Outlines and /PageMode on the document catalog.
+ */
 function addOutlines(pdfDoc, groups) {
   const ctx   = pdfDoc.context;
   const pages = pdfDoc.getPages();
 
+  // Destination: show page `idx`, scaled to fit the window.
   const dest = idx => ctx.obj([pages[idx].ref, PDFName.of('Fit')]);
 
   const laydownRefs = groups.map(group => {
@@ -222,6 +281,7 @@ function addOutlines(pdfDoc, groups) {
         Count:  PDFNumber.of(-1), // collapsed
       }));
 
+      // The parent object did not exist when the child was made; link it now.
       ctx.lookup(narRef).set(PDFName.of('Parent'), atkRef);
       return { atkRef, narRef };
     });
@@ -264,7 +324,7 @@ function addOutlines(pdfDoc, groups) {
     Type:  PDFName.of('Outlines'),
     First: laydownRefs[0],
     Last:  laydownRefs[laydownRefs.length-1],
-    Count: PDFNumber.of(laydownRefs.length),
+    Count: PDFNumber.of(laydownRefs.length),   // visible top-level items (children are collapsed)
   }));
 
   laydownRefs.forEach(ldRef =>
@@ -276,6 +336,14 @@ function addOutlines(pdfDoc, groups) {
 
 // ── Main ──────────────────────────────────────────────────────────────────────
 
+/**
+ * Builds combined_with_narratives.pdf: for each spreadsheet row (laydown ×
+ * attack), the title page, the content pages and the narrative page(s),
+ * padded to an even page count, then the bookmarks.
+ *
+ * @returns {Promise<void>} Returns nothing. Writes the PDF to <output-dir>;
+ *   exits with code 1 on bad arguments.
+ */
 async function main() {
   const [,, outDir, xlsxPath] = process.argv;
   if (!outDir || !xlsxPath) {
@@ -319,6 +387,7 @@ async function main() {
 
   // 4. Build narrative items per combination row ────────────────────────────────
   const combinations = [];
+  // Row label format: "<laydown file stem> / <attack name>". Other rows are skipped.
   for (let ri = 1; ri < rows.length; ri++) {
     const label = String(rows[ri][0] || '').trim();
     const sep   = label.indexOf(' / ');
@@ -332,6 +401,8 @@ async function main() {
     const attackJson = attackJsons[attackName];
     const rowNum     = ri + 1; // 1-based xlsx row number
 
+    // One item per attacked target that has a column, a colored cell and a
+    // narrative for that level.
     const narrativeItems = [];
     for (const entry of attackJson.attacks) {
       const colIdx = colTargetIds.indexOf(entry.targetId);
@@ -371,6 +442,8 @@ async function main() {
   let   curLaydown    = null;
   let   curGroup      = null;
 
+  // Rows must be sorted by laydown: a new bookmark group starts each time the
+  // laydown changes from the previous row.
   for (const combo of combinations) {
     // New laydown group
     if (combo.laydownStem !== curLaydown) {
@@ -402,7 +475,8 @@ async function main() {
     for (const p of await combined.copyPages(contentDoc, contentDoc.getPageIndices()))
       combined.addPage(p);
 
-    // Narrative page(s)
+    // Narrative page(s). With no items, no page is added and this index points
+    // at the next page (padding or the next title page).
     const narrativePageIdx = combined.getPageCount();
     if (combo.narrativeItems.length > 0) {
       const html = buildNarrativeHtml(
@@ -414,7 +488,8 @@ async function main() {
         combined.addPage(p);
     }
 
-    // Duplex padding — keep even total page count
+    // Duplex padding — keep even total page count, so each title page prints
+    // on a front side. The blank page copies the size of the last page.
     if (combined.getPageCount() % 2 !== 0) {
       const last   = combined.getPage(combined.getPageCount() - 1);
       const { width, height } = last.getSize();

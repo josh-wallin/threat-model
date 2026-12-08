@@ -1,6 +1,16 @@
 /**
  * runSimulation.test.js — runSimulationCore() with mock catalogs, a mock Pk
  * table and a mock doctrine. Deterministic: tiers are 1.0 and rng is fixed.
+ *
+ * Runs in: Vitest (`npm test`).
+ * Fixtures: buildMockConfig() and the MOCK_* objects from tests/setup.js.
+ * Mock magazines per battery: sam 100, bmd 10, laser 999 (not used), gun 450,
+ * cap 50. Mock cells: sam pk 1 × 2 shots against all but mrbm_a; bmd pk 1 × 1
+ * shot against mrbm_a; laser pk 0.3; gun pk 1 × 150 rounds (one burst); cap
+ * pk 1 × 1 shot. A test that needs other data passes pkTableRaw, doctrineRaw,
+ * rng, draws, overrides, attrition or reserves to buildMockConfig().
+ * Engine rule used in many expected numbers: kills = round(engaged × P), and
+ * Math.round rounds x.5 up.
  */
 
 import { describe, it, expect } from 'vitest';
@@ -10,11 +20,23 @@ import {
 } from './setup.js';
 
 const cfg = buildMockConfig();
+
+/**
+ * Runs runSimulationCore with the default mock config.
+ *
+ * @param {Array<{platformId: string, count: number}>} manifest  attack manifest
+ * @param {Object[]} defenses  defense entries (see mkDef)
+ * @param {Object<string, number>} [mag={}]  magazine state by defId; a missing key means full
+ * @param {Object} [excluded={}]  excluded defIds by threat type (array or per-platform object)
+ * @param {Object} [config=cfg]  engine config
+ * @returns {Object} the runSimulationCore results
+ */
 const run = (manifest, defenses, mag = {}, excluded = {}, config = cfg) =>
   runSimulationCore(manifest, defenses, mag, excluded, config);
 
 // ── Manifest grouping ─────────────────────────────────────────────────────────
 
+// groupManifest: grouping of the attack manifest by threat type.
 describe('groupManifest', () => {
   it('groups by type, keeps manifest order, merges repeats, skips unknowns', () => {
     const g = groupManifest([
@@ -31,6 +53,8 @@ describe('groupManifest', () => {
 
 // ── Basic flow ────────────────────────────────────────────────────────────────
 
+// The result shape (threat type → platform → engagements), the totals, an
+// empty laydown, and the error for an incomplete config.
 describe('runSimulationCore — basic', () => {
 
   it('kills everything with pk 1 and enough magazine', () => {
@@ -63,6 +87,8 @@ describe('runSimulationCore — basic', () => {
 
 // ── Doctrine ──────────────────────────────────────────────────────────────────
 
+// How the doctrine controls the run: system order per threat type, the
+// type order, "Cannot engage" rows for pk 0 cells, and empty or missing lists.
 describe('runSimulationCore — doctrine', () => {
 
   it('engages systems in the doctrine order for the type', () => {
@@ -90,6 +116,7 @@ describe('runSimulationCore — doctrine', () => {
 
   it('processes threat types in typeOrder and carries magazine between them', () => {
     // sam has 100 interceptors; 40 srbm × 2 shots use 80, leaving 20 for drones.
+    // 20 / 2 = 10 drones engaged and killed; 10 get through.
     const r = run([{ platformId: 'drone_a', count: 20 }, { platformId: 'srbm_a', count: 40 }], [mkDef('s1', 'sam')]);
     expect(r.byThreatType.map(t => t.threatType)).toEqual(['srbm', 'drone']);
     const drone = r.byThreatType[1].platforms[0].engagements[0];
@@ -123,6 +150,8 @@ describe('runSimulationCore — doctrine', () => {
 
 // ── Platforms within a type ───────────────────────────────────────────────────
 
+// Several platforms of one threat type: manifest order, a shared magazine,
+// and a separate Pk cell for each platform.
 describe('runSimulationCore — platforms', () => {
 
   it('engages platforms in manifest order and carries magazine between them', () => {
@@ -140,6 +169,7 @@ describe('runSimulationCore — platforms', () => {
     pkTableRaw.cells.sam.drone_b = { pk: 0.5, shots: 1 };
     const r = run([{ platformId: 'drone_a', count: 10 }, { platformId: 'drone_b', count: 10 }], [mkDef('s1', 'sam')], {}, {}, buildMockConfig({ pkTableRaw }));
     const [a, b] = r.byThreatType[0].platforms;
+    // drone_a: 10 × 2 = 20 used; drone_b: 10 × 1 shot at 0.5 → 5 killed.
     expect(a.engagements[0]).toMatchObject({ pkShot: 1,   pk: 1,   shotsPerEngagement: 2, killed: 10 });
     expect(b.engagements[0]).toMatchObject({ pkShot: 0.5, pk: 0.5, shotsPerEngagement: 1, killed: 5 });
   });
@@ -147,6 +177,8 @@ describe('runSimulationCore — platforms', () => {
 
 // ── Exclusions and range restrictions ─────────────────────────────────────────
 
+// Excluded entries (the excludedByThreatType argument, array or per-platform
+// object form) and the restrictToThreatTypes field of an entry.
 describe('runSimulationCore — exclusions', () => {
 
   it('excludes a def id for a whole type (array form)', () => {
@@ -174,9 +206,12 @@ describe('runSimulationCore — exclusions', () => {
 
 // ── Magazine state ────────────────────────────────────────────────────────────
 
+// Magazine state: start values, scaling by quantity, carry-over between runs,
+// the partial final engagement, and no change to the caller's object.
 describe('runSimulationCore — magazine', () => {
 
   it('starts from initialMagazineState when a key exists, else full', () => {
+    // s1 starts with 4: 4 / 2 = 2 killed. s2 has no key, so it starts full (100).
     const r = run([{ platformId: 'drone_a', count: 10 }], [mkDef('s1', 'sam'), mkDef('s2', 'sam')], { s1: 4 });
     const [e1, e2] = allEngagements(r);
     expect(e1).toMatchObject({ defId: 's1', magazineAtStart: 4, killed: 2, magazineRemaining: 0 });
@@ -196,7 +231,7 @@ describe('runSimulationCore — magazine', () => {
   it('carries depletion across successive runs through extractMag()', () => {
     const def = [mkDef('s1', 'sam')];
     const r1 = run([{ platformId: 'drone_a', count: 30 }], def);           // uses 60
-    const r2 = run([{ platformId: 'drone_a', count: 30 }], def, extractMag(r1));
+    const r2 = run([{ platformId: 'drone_a', count: 30 }], def, extractMag(r1));   // 40 left → 20 killed, 10 out
     expect(allEngagements(r2)[0]).toMatchObject({ magazineAtStart: 40, killed: 20, magazineRemaining: 0 });
     expect(r2.totalOut).toBe(10);
   });
@@ -210,6 +245,7 @@ describe('runSimulationCore — magazine', () => {
   });
 
   it('a magazine too low for a full engagement still fires what it has', () => {
+    // 1 interceptor < 2 shots: no full engagement, one partial shot at per-shot Pk 1.
     const r = run([{ platformId: 'drone_a', count: 10 }], [mkDef('s1', 'sam')], { s1: 1 });
     const e = allEngagements(r)[0];
     expect(e).toMatchObject({ killed: 1, interceptorsUsed: 1, magazineRemaining: 0, partialShots: 1 });
@@ -224,8 +260,12 @@ describe('runSimulationCore — magazine', () => {
 
 // ── Models inside the engine ──────────────────────────────────────────────────
 
+// The four engagement models inside a full run: per-pass caps shared across
+// the platforms of one threat type, separate patrols, and the shot roll.
+// Most tests set the drone doctrine to one system so only that model fires.
 describe('runSimulationCore — models', () => {
 
+  // 100 × 0.3 = 30 expected kills; the cap of 10 limits it to 10.
   it('directed energy caps kills per pass and spends nothing', () => {
     const r = run([{ platformId: 'drone_a', count: 100 }], [mkDef('l1', 'laser')], {}, {}, buildMockConfig({ doctrineRaw: { ...MOCK_DOCTRINE, engage: { ...MOCK_DOCTRINE.engage, drone: ['laser'] } } }));
     expect(allEngagements(r)[0]).toMatchObject({ killed: 10, interceptorsUsed: 0, shotsPerEngagement: 0, model: 'directed_energy' });
@@ -238,6 +278,7 @@ describe('runSimulationCore — models', () => {
     expect(e.interceptorsUsed).toBeCloseTo(150);
   });
 
+  // 20 at Pk 1 + 30 at pLow 0.5 = 35 killed; 50 engaged × 1 shot = 50 used.
   it('patrol applies the cap and pLow', () => {
     const r = run([{ platformId: 'drone_a', count: 50 }], [mkDef('shared_cap', 'cap')], {}, {}, buildMockConfig({ doctrineRaw: { ...MOCK_DOCTRINE, engage: { ...MOCK_DOCTRINE.engage, drone: ['cap'] } } }));
     expect(allEngagements(r)[0]).toMatchObject({ killed: 35, interceptorsUsed: 50, model: 'patrol' });
@@ -258,6 +299,7 @@ describe('runSimulationCore — models', () => {
     const [a, b] = r.byThreatType[0].platforms;
     expect(a.engagements[0].killed).toBe(1);
     expect(a.engagements[0].interceptorsUsed).toBeCloseTo(150);
+    // The one burst of the pass went at drone_a, so drone_b gets none.
     expect(b.engagements[0].killed).toBe(0);
     expect(b.engagements[0].interceptorsUsed).toBeCloseTo(0);
   });
@@ -282,6 +324,8 @@ describe('runSimulationCore — models', () => {
     expect(r.totalOut).toBe(0);
   });
 
+  // The engine keys entries by id, so the second listing replaces the first:
+  // one row, 35 killed of 50, 15 out.
   it('treats two listings of one id as a single patrol', () => {
     const doctrineRaw = { ...MOCK_DOCTRINE, engage: { ...MOCK_DOCTRINE.engage, drone: ['cap'] } };
     const r = run([{ platformId: 'drone_a', count: 50 }], [mkDef('shared_cap', 'cap'), mkDef('shared_cap', 'cap')], {}, {}, buildMockConfig({ doctrineRaw }));
@@ -289,6 +333,8 @@ describe('runSimulationCore — models', () => {
     expect(r.totalOut).toBe(15);
   });
 
+  // 20 cruise missiles use the whole cap of 20; the drone pass gets a new cap.
+  // Magazine 50 covers 20 + 20 shots.
   it('resets caps for each threat type', () => {
     const doctrineRaw = { ...MOCK_DOCTRINE, engage: { ...MOCK_DOCTRINE.engage, drone: ['cap'], cruise_missile: ['cap'] } };
     const r = run([{ platformId: 'cm_a', count: 20 }, { platformId: 'drone_a', count: 20 }], [mkDef('shared_cap', 'cap')], {}, {}, buildMockConfig({ doctrineRaw }));
@@ -308,13 +354,15 @@ describe('runSimulationCore — models', () => {
 
 // ── Tier multipliers ──────────────────────────────────────────────────────────
 
+// Pk tier multipliers from the Pk table: the roll, the multiplier on the
+// per-shot Pk, the cap at 1, and no rng use when all tiers are 1.
 describe('runSimulationCore — tiers', () => {
 
   it('scales pk by the rolled tier and records it', () => {
     const pkTableRaw = JSON.parse(JSON.stringify(MOCK_PK_TABLE));
     pkTableRaw.tiers = { low: 0.5, medium: 1, high: 1.5 };
     pkTableRaw.cells.sam.drone_a = { pk: 0.5, shots: 1 };
-    const config = buildMockConfig({ pkTableRaw, rng: seq([0.1]) });   // low
+    const config = buildMockConfig({ pkTableRaw, rng: seq([0.1]) });   // low: 0.5 × 0.5 = 0.25; 10 × 0.25 = 2.5 → 3
     const r = run([{ platformId: 'drone_a', count: 10 }], [mkDef('s1', 'sam')], {}, {}, config);
     expect(allEngagements(r)[0]).toMatchObject({ pkTier: 'low', tierMultiplier: 0.5, pkShot: 0.25, pk: 0.25, killed: 3 });
   });
@@ -323,7 +371,7 @@ describe('runSimulationCore — tiers', () => {
     const pkTableRaw = JSON.parse(JSON.stringify(MOCK_PK_TABLE));
     pkTableRaw.tiers = { low: 0.5, medium: 1, high: 1.5 };
     pkTableRaw.cells.sam.drone_a = { pk: 0.9, shots: 1 };
-    const config = buildMockConfig({ pkTableRaw, rng: seq([0.9]) });   // high
+    const config = buildMockConfig({ pkTableRaw, rng: seq([0.9]) });   // high: 0.9 × 1.5 = 1.35 → 1
     expect(allEngagements(run([{ platformId: 'drone_a', count: 10 }], [mkDef('s1', 'sam')], {}, {}, config))[0].pkShot).toBe(1);
   });
 
@@ -337,6 +385,9 @@ describe('runSimulationCore — tiers', () => {
 
 // ── Recorded draws and manual overrides ───────────────────────────────────────
 
+// The draw log (createDrawLog): random draws recorded per stream key
+// 'threatType|platformId|defId', replayed per entry, and hashed from the seed
+// when a key has no recorded draw.
 describe('runSimulationCore — recorded draws', () => {
   const mrbm = [{ platformId: 'mrbm_a', count: 2 }];
   const bmds = [mkDef('b1', 'bmd'), mkDef('b2', 'bmd')];
@@ -353,6 +404,7 @@ describe('runSimulationCore — recorded draws', () => {
     const draws = createDrawLog({ fresh: seq([0.05, 0.5]) });
     run(mrbm, bmds, { b1: 1.5 }, {}, buildMockConfig({ draws }));
     // b1 now out of the fight: b2 must still get its own (standard) roll, not b1's
+    // The rng throws if called, so every draw must come from the log.
     const replay = createDrawLog({ log: JSON.parse(JSON.stringify(draws.log)), seed: 's' });
     const r = run(mrbm, bmds, {}, { mrbm: ['b1'] }, buildMockConfig({ draws: replay, rng: () => { throw new Error('rng used'); } }));
     expect(allEngagements(r)[0]).toMatchObject({ defId: 'b2', shotsPerEngagementTier: 'standard' });
@@ -369,14 +421,18 @@ describe('runSimulationCore — recorded draws', () => {
   });
 });
 
+// Kill and disengage overrides on one result row (config.overrides keyed
+// threatType → platformId → defId). Later layers engage what is left.
 describe('runSimulationCore — manual overrides', () => {
   const drones = [{ platformId: 'drone_a', count: 10 }];
   const defs   = [mkDef('shared_cap', 'cap'), mkDef('s1', 'sam')];
+  // Config with the given overrides (by defId) for drone_a.
   const ov = o => buildMockConfig({ overrides: { drone: { drone_a: o } } });
 
   it('forces the kills, spends kills × shots per threat, and lets later layers engage the rest', () => {
     const base = run(drones, defs);
     expect(allEngagements(base).map(e => e.defId)).toEqual(['shared_cap']);   // the CAP killed all 10
+    // CAP: 4 kills × 1 shot = 4 used, 50 − 4 = 46. SAM: 6 × 2 = 12 used.
     const r = run(drones, defs, {}, {}, ov({ shared_cap: { killed: 4, survived: 6 } }));
     const [cap, sam] = allEngagements(r);
     expect(cap).toMatchObject({ killed: 4, survived: 6, interceptorsUsed: 4, magazineRemaining: 46, isManualOverride: true, note: 'Manual override' });
@@ -384,6 +440,8 @@ describe('runSimulationCore — manual overrides', () => {
     expect(r.totalOut).toBe(0);
   });
 
+  // 15 reach the CAP: a kills override keeps 4 killed; a survived-only
+  // override keeps 6 survivors, so 15 − 6 = 9 killed.
   it('keeps the kill count when more threats reach the layer; survived-only overrides keep the survivors', () => {
     expect(allEngagements(run([{ platformId: 'drone_a', count: 15 }], defs, {}, {}, ov({ shared_cap: { killed: 4, survived: 6 } })))[0].killed).toBe(4);
     expect(allEngagements(run([{ platformId: 'drone_a', count: 15 }], defs, {}, {}, ov({ shared_cap: { survived: 6 } })))[0].killed).toBe(9);
@@ -397,11 +455,15 @@ describe('runSimulationCore — manual overrides', () => {
   });
 });
 
+// The `used` (interceptors used) override: the default cost of forced kills,
+// spending from the reserve chips, shortfalls, and systems with no magazine.
 describe('runSimulationCore — interceptors used overrides', () => {
   const drones = [{ platformId: 'drone_a', count: 10 }];
   const defs   = [mkDef('shared_cap', 'cap'), mkDef('s1', 'sam')];
   const off    = { shared_cap: { survived: 10, disengaged: true } };   // the SAM faces all 10
+  // Config with the CAP disengaged plus the given overrides; `extra` adds config keys (reserves).
   const ov = (o, extra = {}) => buildMockConfig({ overrides: { drone: { drone_a: { ...off, ...o } } }, ...extra });
+  // The SAM result row of a run.
   const sam = r => allEngagements(r).find(e => e.defId === 's1');
 
   it('caps the default use at the magazine when the kills cost more', () => {
@@ -411,12 +473,14 @@ describe('runSimulationCore — interceptors used overrides', () => {
   });
 
   it('spends a set number above the magazine from the reserve', () => {
+    // 16 used: 10 from the magazine, 6 from the reserve of 20.
     const r = run(drones, defs, { s1: 10 }, {}, ov({ s1: { killed: 8, used: 16 } }, { reserves: { s1: 20 } }));
     expect(sam(r)).toMatchObject({ killed: 8, interceptorsUsed: 16, magazineRemaining: 0, reserveAtStart: 20, reserveUsed: 6 });
     expect(sam(r).usedShort).toBeUndefined();
   });
 
   it('spends only what the magazine and reserve hold, and records the shortfall', () => {
+    // 16 set; 10 + 2 = 12 available, so 4 short. Without a reserve: 10 used, 6 short.
     const r = run(drones, defs, { s1: 10 }, {}, ov({ s1: { killed: 8, used: 16 } }, { reserves: { s1: 2 } }));
     expect(sam(r)).toMatchObject({ interceptorsUsed: 12, magazineRemaining: 0, reserveUsed: 2, usedShort: 4 });
     const noReserve = run(drones, defs, { s1: 10 }, {}, ov({ s1: { killed: 8, used: 16 } }));
@@ -436,6 +500,7 @@ describe('runSimulationCore — interceptors used overrides', () => {
     expect(sam(run(drones, defs, {}, {}, ov({ s1: { killed: 0, used: 0 } })))).toMatchObject({ killed: 0, survived: 10, interceptorsUsed: 0 });
   });
 
+  // 2 kills × 150 rounds = 300 used; 450 − 300 = 150 left.
   it('charges a gun one burst per kill', () => {
     const r = run(drones, [mkDef('g1', 'gun')], {}, {}, buildMockConfig({ overrides: { drone: { drone_a: { g1: { killed: 2 } } } } }));
     expect(allEngagements(r)[0]).toMatchObject({ killed: 2, interceptorsUsed: 300, magazineRemaining: 150 });
@@ -444,6 +509,8 @@ describe('runSimulationCore — interceptors used overrides', () => {
   it('ignores interceptors used on a system without a magazine', () => {
     const laser = [mkDef('l1', 'laser')];
     const set = o => buildMockConfig({ overrides: { drone: { drone_a: { l1: o } } } });
+    // A `used` value alone is not a forced override for a laser: the row
+    // follows the model (10 × 0.3 = 3 killed).
     expect(allEngagements(run(drones, laser, {}, {}, set({ killed: 9, used: 5 })))[0]).toMatchObject({ killed: 9, interceptorsUsed: 0, isManualOverride: true });
     const usedOnly = allEngagements(run(drones, laser, {}, {}, set({ used: 5 })))[0];
     expect(usedOnly.isManualOverride).toBeUndefined();
@@ -453,6 +520,8 @@ describe('runSimulationCore — interceptors used overrides', () => {
   it('lets a system that cannot engage a platform (pk 0) be given kills', () => {
     const mrbm = [{ platformId: 'mrbm_a', count: 5 }];
     const both = [mkDef('b1', 'bmd'), mkDef('s1', 'sam')];
+    // bmd is disengaged so all 5 MRBMs reach sam, whose mrbm_a cell is pk 0, shots 0.
+    // With no cell shots, a forced kill costs 1 interceptor: 3 used, 97 left.
     const set = o => buildMockConfig({ overrides: { mrbm: { mrbm_a: { b1: { survived: 5, disengaged: true }, ...o } } } });
     expect(allEngagements(run(mrbm, both, {}, {}, set({})))[1]).toMatchObject({ defId: 's1', note: 'Cannot engage', killed: 0 });
     const r = run(mrbm, both, {}, {}, set({ s1: { killed: 3 } }));
@@ -469,9 +538,12 @@ describe('runSimulationCore — interceptors used overrides', () => {
   });
 });
 
+// The `incoming` override: set the number of threats that reach a layer.
+// addedCount / totalAdded record the difference from the run's own count.
 describe('runSimulationCore — incoming overrides', () => {
   const drones = [{ platformId: 'drone_a', count: 10 }];
   const defs   = [mkDef('shared_cap', 'cap'), mkDef('s1', 'sam')];
+  // Config with the given overrides (by defId) for drone_a.
   const ov = o => buildMockConfig({ overrides: { drone: { drone_a: o } } });
 
   it('adds threats at a layer even after earlier layers killed everything', () => {
@@ -488,7 +560,7 @@ describe('runSimulationCore — incoming overrides', () => {
     const [cap, sam] = allEngagements(r);
     expect(cap).toMatchObject({ threatsIn: 30, killed: 25 });            // 20 at full Pk, the other 10 at 0.5
     expect(sam).toMatchObject({ threatsIn: 4, incomingFrom: cap.survived, killed: 4 });
-    expect(r.totalAdded).toBe(4 - cap.survived);
+    expect(r.totalAdded).toBe(4 - cap.survived);   // 4 − 5 = −1: removed threats count as negative
   });
 
   it('combines with a kill override on the same layer and leaves other platforms alone', () => {
@@ -509,6 +581,8 @@ describe('runSimulationCore — incoming overrides', () => {
   });
 });
 
+// Organic attrition (config.attrition: percent lost per threat type).
+// Arrivals = ceil(count × (100 − pct) / 100), so losses round down.
 describe('runSimulationCore — organic attrition', () => {
   it('rounds arrivals up', () => {
     expect(attritionArrivals(250, 5)).toBe(238);    // 237.5 → 238, 12 lost
@@ -541,8 +615,11 @@ describe('runSimulationCore — organic attrition', () => {
 
 // ── Normalisers ───────────────────────────────────────────────────────────────
 
+// The normalizers that clean raw doctrine and Pk table files: warnings for
+// unknown ids, duplicate removal, dense tables and clamped values.
 describe('normalizeDoctrine / normalizePkTable', () => {
 
+  // fpv is not in typeOrder, so its engage list is dropped with a warning.
   it('drops unknown systems and types with warnings and fills missing lists', () => {
     const { doctrine, warnings } = normalizeDoctrine({ typeOrder: ['drone', 'bogus', 'drone'], engage: { drone: ['sam', 'nope', 'sam'], fpv: ['sam'] } }, cfg.defenseCatalog);
     expect(doctrine.typeOrder).toEqual(['drone']);

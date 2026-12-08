@@ -19,38 +19,79 @@
  *
  * State is held in memory and mirrored to localStorage under its own key so
  * an accidental reload doesn't lose work. Nothing here touches app.js state.
+ *
+ * Runs in the browser on blue/index.html, after engine.js, catalog.js, ui.js
+ * and builder-common.js. Start: initBlue() on DOMContentLoaded.
+ *   Reads:   data/targets.json, defenses.json, attacks.json, presets.json
+ *            (through loadCatalogs()); data/defaults.json (Load Default
+ *            Laydown, and the first visit); a laydown JSON file (Import).
+ *   Writes:  a laydown JSON file (Export) —
+ *            { version: '1.0', name, defaults: { targetId: [entries] } },
+ *            entry = { id, system, quantity, notes, operator, chips, disabled? }.
+ *   Storage: localStorage 'threatmodel_blue_builder_v1' = { name, laydown }.
+ *   DOM:     #builder-main (country sections and target cards),
+ *            #country-pills, #laydown-name, the header buttons, the hidden
+ *            #import-laydown-input, and the ui.js modal and toast.
+ *   Globals: laydown, laydownName; test hooks window._blueState,
+ *            _blueBuildExport, _blueApplyData, _blueReady.
  */
 
 const BLUE_STORAGE_KEY   = 'threatmodel_blue_builder_v1';
 const BLUE_DEFAULT_PREFIX = 'blue_laydown';  // blank name → blue_laydown_YYYY-MM-DD_HHMM
 const DEFAULT_CHIPS      = 1;                // initial load only
 
-/** Parse a typed chip count: a number ≥ 0, fractions allowed (0.5). Null when invalid. */
+/**
+ * Parse a typed chip count: a number ≥ 0, fractions allowed (0.5). Null when invalid.
+ * A decimal comma is accepted ("0,5" → 0.5).
+ *
+ * @param {*} text  the typed text
+ * @returns {number|null} the chip count, rounded to 6 decimal places, or null
+ */
 function parseChipsInput(text) {
+  // Only the first comma becomes a period; "1,000,5" then fails the pattern.
   const t = String(text ?? '').trim().replace(',', '.');
+  // Accepts "2", "0.5", ".5" and "2."; rejects signs, exponents and other text.
   if (!/^\d*\.?\d+$|^\d+\.$/.test(t)) return null;
   const n = Number(t);
+  // Round to 6 decimals to remove float noise such as 0.30000000000000004.
   return Number.isFinite(n) && n >= 0 ? Math.round(n * 1e6) / 1e6 : null;
 }
 
-/** "1 chip", "0.5 chips", "0 chips (starts empty)". */
+/**
+ * Display text for a chip count: "1 chip", "0.5 chips", "0 chips (starts empty)".
+ *
+ * @param {number} chips  the entry's chip total
+ * @returns {string} the label
+ */
 function chipText(chips) {
   if (chips === 0) return '0 chips (starts empty)';
   return `${chips} chip${chips === 1 ? '' : 's'}`;
 }
 
+// laydown entries can also carry `disabled: true` and `sharedId` (kept from
+// an imported file); see applyLaydownData().
 let laydown     = {};   // { [targetId]: [ { system, quantity, notes, operator, chips } ] }
-let laydownName = '';
+let laydownName = '';   // text of the "Laydown name" field
 
 // ─────────────────────────────────────────────────────────────────────────────
 // State helpers
 // ─────────────────────────────────────────────────────────────────────────────
 
+/**
+ * Save the draft (name and laydown) to localStorage.
+ *
+ * Returns nothing. Writes BLUE_STORAGE_KEY.
+ */
 function persistBlue() {
   saveBuilderState(BLUE_STORAGE_KEY, { name: laydownName, laydown });
 }
 
-/** Returns true if a saved draft existed (even an empty one). */
+/**
+ * Load the saved draft from localStorage into `laydown` and `laydownName`,
+ * and convert chip fields of older drafts.
+ *
+ * @returns {boolean} true if a saved draft existed (even an empty one)
+ */
 function restoreBlue() {
   const s = loadBuilderState(BLUE_STORAGE_KEY);
   if (!s) return false;
@@ -76,12 +117,28 @@ function restoreBlue() {
   return true;
 }
 
+/**
+ * Entries at one target.
+ *
+ * @param {string} targetId  target id
+ * @returns {object[]} the target's entries (the live array), or a new empty array
+ */
 function entriesFor(targetId) { return laydown[targetId] || []; }
 
+/**
+ * Number of entries in the whole draft.
+ *
+ * @returns {number} entry count over all targets
+ */
 function totalEntries() {
   return Object.values(laydown).reduce((n, arr) => n + arr.length, 0);
 }
 
+/**
+ * Number of targets that have at least one entry.
+ *
+ * @returns {number} target count
+ */
 function targetsWithEntries() {
   return Object.keys(laydown).filter(id => laydown[id].length > 0).length;
 }
@@ -90,8 +147,21 @@ function targetsWithEntries() {
 // Rendering
 // ─────────────────────────────────────────────────────────────────────────────
 
+/**
+ * DOM id of a country section, e.g. "country_saudi_arabia".
+ *
+ * @param {string} country  country name
+ * @returns {string} the id
+ */
 function countryDomId(country) { return 'country_' + slugify(country); }
 
+/**
+ * Draw the whole page: one section per country with a card per target, and
+ * one jump pill per country in the header. A pill click scrolls to its section.
+ *
+ * Returns nothing. Replaces the contents of #builder-main and #country-pills
+ * (an open add form is lost) and updates the counts.
+ */
 function renderAll() {
   const main  = document.getElementById('builder-main');
   const pills = document.getElementById('country-pills');
@@ -127,6 +197,11 @@ function renderAll() {
   updateCounts();
 }
 
+/**
+ * Update the entry count on each country badge and country pill.
+ *
+ * Returns nothing. Changes badge and pill text only.
+ */
 function updateCounts() {
   for (const [country, targets] of targetsByCountry()) {
     const cid   = countryDomId(country);
@@ -138,6 +213,12 @@ function updateCounts() {
   }
 }
 
+/**
+ * Create the card element of one target (id "tc-<targetId>") and fill it.
+ *
+ * @param {object} target  a targets.json record
+ * @returns {HTMLDivElement} the new card
+ */
 function buildCard(target) {
   const card = document.createElement('div');
   card.className      = 'target-card';
@@ -147,7 +228,12 @@ function buildCard(target) {
   return card;
 }
 
-/** Re-render a single card in place (keeps the rest of the page untouched). */
+/**
+ * Re-render a single card in place (keeps the rest of the page untouched).
+ *
+ * @param {string} targetId  target id
+ * Returns nothing. Rebuilds the card (its add form closes) and updates the counts.
+ */
 function refreshCard(targetId) {
   const card   = document.getElementById(`tc-${targetId}`);
   const target = getBuilderTarget(targetId);
@@ -155,6 +241,17 @@ function refreshCard(targetId) {
   updateCounts();
 }
 
+/**
+ * Fill a target card: header, the list of added systems, and the hidden
+ * "Add Defense System" form with its System and Operator search boxes.
+ * Wires every control of the card: "+ Add Defense System" opens the form,
+ * "Add System" (or Enter in Notes) adds the entry, "Cancel" closes the form.
+ * Stores the two search-box handles on the card as `card._ta`.
+ *
+ * @param {HTMLElement} card  the card element (its contents are replaced)
+ * @param {object} target     the target record
+ * Returns nothing.
+ */
 function fillCard(card, target) {
   const entries = entriesFor(target.id);
   card.classList.toggle('has-defenses', entries.length > 0);
@@ -226,6 +323,8 @@ function fillCard(card, target) {
   const chipsInput    = card.querySelector('.tc-chips');
   const notesInput    = card.querySelector('.tc-notes');
 
+  // Show or hide the interceptor hint for the chosen system and quantity.
+  // card._ta is not set yet while the system box is being attached, hence `?.`.
   const refreshMagInfo = () => {
     const text = magazineInfoText(card._ta?.system.value(), parseInt(qtyInput.value, 10));
     magInfo.classList.toggle('hidden', !text);
@@ -240,6 +339,7 @@ function fillCard(card, target) {
   });
 
   // Same behaviour as the main tool: presets and patrol assets lock quantity to 1.
+  // onEnter skips the locked Quantity field and goes to Operator.
   const systemTA = attachTypeAhead(systemInput, {
     items:     systemTypeAheadItems(),
     emptyText: 'No matching systems',
@@ -257,8 +357,8 @@ function fillCard(card, target) {
     }
   });
 
-  card._ta = { system: systemTA, operator: operatorTA };
-  operatorTA.setValue('United States');
+  card._ta = { system: systemTA, operator: operatorTA };   // used by openForm() / closeForm()
+  operatorTA.setValue('United States');                     // default operator
 
   qtyInput.addEventListener('input', refreshMagInfo);
   qtyInput.addEventListener('keydown', e => {
@@ -274,6 +374,8 @@ function fillCard(card, target) {
 
   card.querySelector('.tc-btn-add').addEventListener('click', () => openForm(card));
   card.querySelector('.tc-cancel').addEventListener('click', () => closeForm(card));
+  // "Add System": validate the form, add the entry (or every component of a
+  // preset), save the draft and redraw the card.
   card.querySelector('.tc-confirm').addEventListener('click', () => {
     const systemId = systemTA.value();
     const qty      = Math.max(1, parseInt(qtyInput.value, 10) || 1);
@@ -288,6 +390,7 @@ function fillCard(card, target) {
     if (added > 0) {
       persistBlue();
       refreshCard(target.id);   // rebuilds the card with its form closed
+      // A new patrol can change the #numbers shown on other cards.
       if (DEFENSE_CATALOG[systemId]?.isShared) refreshPatrolCards(systemId);
       showToast(`Added ${added} system${added !== 1 ? 's' : ''} to ${target.name}.`);
     }
@@ -301,6 +404,16 @@ function fillCard(card, target) {
   card.querySelector('.tc-add-form').classList.add('hidden');
 }
 
+/**
+ * Create the list row of one added entry: name (with patrol number),
+ * quantity or "patrol asset", operator, a clickable chip count, notes, and a
+ * ✕ remove button. The row's left colour is the system's tier colour.
+ *
+ * @param {string} targetId  target id
+ * @param {object} entry     the laydown entry
+ * @param {number} index     the entry's index in laydown[targetId]
+ * @returns {HTMLDivElement} the new row
+ */
 function buildRow(targetId, entry, index) {
   const catalog = DEFENSE_CATALOG[entry.system];
   const row = document.createElement('div');
@@ -331,6 +444,12 @@ function buildRow(targetId, entry, index) {
  * Edit an added system's chips in place. Enter or clicking away saves;
  * Escape cancels. Fractions are allowed (0.5); invalid text is rejected and
  * the old value kept. Only the row is redrawn, so an open add form is kept.
+ *
+ * @param {string} targetId    target id
+ * @param {number} index       the entry's index in laydown[targetId]
+ * @param {HTMLElement} row    the entry's row (replaced when the edit ends)
+ * @param {HTMLElement} span   the chip-count text (replaced by an input)
+ * Returns nothing. Saves the draft when the value changes.
  */
 function editRowChips(targetId, index, row, span) {
   const entry = laydown[targetId]?.[index];
@@ -345,6 +464,8 @@ function editRowChips(targetId, index, row, span) {
   input.focus();
   input.select();
 
+  // finish(save): end the edit once. The guard stops a second run, because
+  // replacing the row after Enter or Escape can also fire `blur` on the input.
   let done = false;
   const finish = save => {
     if (done) return;
@@ -371,6 +492,13 @@ function editRowChips(targetId, index, row, span) {
 // Add-form open/close (only one form open at a time)
 // ─────────────────────────────────────────────────────────────────────────────
 
+/**
+ * Open a card's add form ("+ Add Defense System") and focus its System box.
+ * Any other open add form is hidden (its field values stay).
+ *
+ * @param {HTMLElement} card  the target card
+ * Returns nothing.
+ */
 function openForm(card) {
   for (const other of document.querySelectorAll('.tc-add-form:not(.hidden)')) {
     other.classList.add('hidden');
@@ -380,6 +508,13 @@ function openForm(card) {
   card._ta.system.focus();
 }
 
+/**
+ * Close a card's add form ("Cancel") and reset every field: System empty,
+ * Operator United States, Quantity 1, Chips 1, Notes empty.
+ *
+ * @param {HTMLElement} card  the target card
+ * Returns nothing.
+ */
 function closeForm(card) {
   const form = card.querySelector('.tc-add-form');
   form.classList.add('hidden');
@@ -394,7 +529,19 @@ function closeForm(card) {
 // Laydown CRUD — mirrors addDefense() + the preset expansion in app.js
 // ─────────────────────────────────────────────────────────────────────────────
 
-/** Returns the number of entries actually added. */
+/**
+ * Add a system, or every component of a preset, to a target. A preset's
+ * components keep their own quantity and notes; operator and chips apply to
+ * each component.
+ *
+ * @param {string} targetId  target id
+ * @param {string} systemId  system id or preset id
+ * @param {number} quantity  systems (file units); ignored for a preset
+ * @param {string} notes     notes; ignored for a preset
+ * @param {string} operator  operator country
+ * @param {number} chips     chip total for each new entry
+ * @returns {number} the number of entries actually added
+ */
 function addEntries(targetId, systemId, quantity, notes, operator, chips) {
   const preset = getBuilderPreset(systemId);
   if (preset) {
@@ -407,6 +554,17 @@ function addEntries(targetId, systemId, quantity, notes, operator, chips) {
   return addOneEntry(targetId, systemId, quantity, notes, operator, chips);
 }
 
+/**
+ * Append one entry to a target's list. The caller saves and redraws.
+ *
+ * @param {string} targetId  target id
+ * @param {string} systemId  system id (not a preset)
+ * @param {number} quantity  systems (file units); forced to 1 for a patrol
+ * @param {string} notes     notes
+ * @param {string} operator  operator country
+ * @param {number} chips     chip total
+ * @returns {number} 1 when added; 0 for an unknown system (shows an error toast)
+ */
 function addOneEntry(targetId, systemId, quantity, notes, operator, chips) {
   const catalog = DEFENSE_CATALOG[systemId];
   if (!catalog) { showToast(`Unknown system "${systemId}".`, true); return 0; }
@@ -422,7 +580,7 @@ function addOneEntry(targetId, systemId, quantity, notes, operator, chips) {
 
   laydown[targetId].push({
     system:   systemId,
-    quantity: Math.max(1, quantity | 0),
+    quantity: Math.max(1, quantity | 0),   // `| 0` truncates to an integer
     notes:    notes || '',
     operator,
     chips
@@ -430,6 +588,14 @@ function addOneEntry(targetId, systemId, quantity, notes, operator, chips) {
   return 1;
 }
 
+/**
+ * Remove one entry from a target (the row's ✕ button).
+ *
+ * @param {string} targetId  target id
+ * @param {number} index     the entry's index in laydown[targetId]
+ * Returns nothing. Saves the draft and redraws the card (and every card with
+ * the same patrol type, so patrol numbers stay right).
+ */
 function removeEntry(targetId, index) {
   const arr = laydown[targetId];
   if (!arr || index < 0 || index >= arr.length) return;
@@ -445,9 +611,13 @@ function removeEntry(targetId, index) {
  * two or more patrols numbers them #1, #2, … in target-list order, then list
  * order. Entries that kept an older laydown's shared id (sharedId) are one
  * patrol wherever they are listed. Null when the type has a single patrol.
+ *
+ * @param {object} entry  a laydown entry
+ * @returns {number|null} 1-based patrol number, or null (not a patrol, or the only one)
  */
 function builderPatrolNumber(entry) {
   if (!DEFENSE_CATALOG[entry.system]?.isShared) return null;
+  // One key per patrol: the sharedId string, else the entry object itself.
   const keys = [];
   for (const t of BUILDER_DATA.targets) {
     for (const e of laydown[t.id] || []) {
@@ -460,7 +630,12 @@ function builderPatrolNumber(entry) {
   return keys.indexOf(entry.sharedId || entry) + 1;
 }
 
-/** Redraw every card that lists a patrol type, so all their numbers stay right. */
+/**
+ * Redraw every card that lists a patrol type, so all their numbers stay right.
+ *
+ * @param {string} systemId  the patrol system id
+ * Returns nothing.
+ */
 function refreshPatrolCards(systemId) {
   for (const t of BUILDER_DATA.targets) {
     if ((laydown[t.id] || []).some(e => e.system === systemId)) refreshCard(t.id);
@@ -475,6 +650,13 @@ function refreshPatrolCards(systemId) {
  * Convert a laydown-file object ({ defaults: { targetId: [entries] } }) into
  * builder state. Unknown targets/systems are skipped with a warning.
  * Returns the list of warnings. Does NOT touch laydownName.
+ * Replaces `laydown` only when the file is valid; the caller saves and redraws.
+ * Entry ids in the file are dropped (export writes new ids), except an old
+ * shared patrol id, which is kept as `sharedId`.
+ *
+ * @param {object} data  the parsed laydown file
+ * @returns {string[]} warnings for skipped targets and entries
+ * @throws {Error} when `data.defaults` is missing or not an object
  */
 function applyLaydownData(data) {
   if (!data || !data.defaults || typeof data.defaults !== 'object' || Array.isArray(data.defaults)) {
@@ -523,6 +705,12 @@ function applyLaydownData(data) {
   return warnings;
 }
 
+/**
+ * Ask the user to confirm before an action replaces a non-empty draft.
+ *
+ * @param {string} actionLabel  the action name, used as the modal title
+ * @returns {Promise<boolean>} true to continue (also when the draft is empty)
+ */
 async function confirmDiscardIfNeeded(actionLabel) {
   if (totalEntries() === 0) return true;
   return showModal({
@@ -535,7 +723,12 @@ async function confirmDiscardIfNeeded(actionLabel) {
   });
 }
 
-/** Fetch data/defaults.json into the draft. Returns warnings, or null on failure. */
+/**
+ * Fetch data/defaults.json into the draft. Returns warnings, or null on failure.
+ * Shows an error toast on failure. Does not save or redraw.
+ *
+ * @returns {Promise<string[]|null>} import warnings, or null when the load failed
+ */
 async function fetchDefaultsIntoDraft() {
   let data;
   try {
@@ -548,6 +741,14 @@ async function fetchDefaultsIntoDraft() {
   catch (err) { showToast('Load failed — ' + err.message, true); return null; }
 }
 
+/**
+ * "Load Default Laydown" button: after a confirm (when the draft is not
+ * empty), replace the draft with data/defaults.json.
+ *
+ * @returns {Promise<void>}
+ * Returns nothing. Saves the draft, redraws the page and shows a toast.
+ * The laydown name does not change.
+ */
 async function loadDefaultLaydown() {
   if (!await confirmDiscardIfNeeded('Load Default Laydown')) return;
   const warnings = await fetchDefaultsIntoDraft();
@@ -557,6 +758,15 @@ async function loadDefaultLaydown() {
   finishImportToast('Default laydown loaded', warnings, '[blue] loadDefaultLaydown');
 }
 
+/**
+ * "Import Laydown…" file choice: after a confirm (when the draft is not
+ * empty), replace the draft with the file. A non-empty `name` in the file
+ * becomes the laydown name.
+ *
+ * @param {File} file  the chosen laydown JSON file
+ * @returns {Promise<void>}
+ * Returns nothing. Saves the draft, redraws the page and shows a toast.
+ */
 async function importLaydownFile(file) {
   if (!await confirmDiscardIfNeeded('Import Laydown')) return;
   let data;
@@ -576,6 +786,15 @@ async function importLaydownFile(file) {
   finishImportToast('Laydown imported', warnings, '[blue] importLaydownFile');
 }
 
+/**
+ * Show the result toast of a load or import: systems and targets loaded, and
+ * the warning count. Warnings go to the console.
+ *
+ * @param {string} prefix      toast start, e.g. 'Laydown imported'
+ * @param {string[]} warnings  warnings from applyLaydownData()
+ * @param {string} logTag      console prefix for the warnings
+ * Returns nothing. The toast is an error toast when there are warnings.
+ */
 function finishImportToast(prefix, warnings, logTag) {
   const n   = totalEntries();
   const t   = targetsWithEntries();
@@ -587,6 +806,12 @@ function finishImportToast(prefix, warnings, logTag) {
   showToast(msg, warnings.length > 0);
 }
 
+/**
+ * "Clear All" button: after a confirm, remove every entry from every target.
+ *
+ * @returns {Promise<void>}
+ * Returns nothing. Saves the empty draft (the name stays) and redraws the page.
+ */
 async function clearAll() {
   if (totalEntries() === 0) { showToast('Nothing to clear.'); return; }
   const ok = await showModal({
@@ -615,6 +840,9 @@ async function clearAll() {
  * (`shared_<system>`) is kept, so that patrol stays one asset wherever it is
  * listed, as the tool treats it. Targets are emitted in targets.json order. The file's `chips` field
  * carries the total loadouts (including the initial load).
+ *
+ * @param {string} name  laydown name written to the file
+ * @returns {{version: string, name: string, defaults: object}} the laydown file object
  */
 function buildLaydownExport(name) {
   const defaults = {};
@@ -640,6 +868,14 @@ function buildLaydownExport(name) {
   return { version: '1.0', name, defaults };
 }
 
+/**
+ * "⬇ Export Laydown" button: download the draft as a laydown JSON file.
+ * A blank name field gives "blue_laydown_YYYY-MM-DD_HHMM" as both the name
+ * and the file name; a typed name is slugified for the file name.
+ *
+ * Returns nothing. Starts a download and shows a toast (an error toast when
+ * the draft is empty).
+ */
 function exportLaydown() {
   const input = document.getElementById('laydown-name');
   const typed = (input.value || '').trim();
@@ -661,6 +897,12 @@ function exportLaydown() {
 // Event wiring + bootstrap
 // ─────────────────────────────────────────────────────────────────────────────
 
+/**
+ * Attach the page-level event handlers: the Laydown name field, the header
+ * buttons, the hidden file input, and Escape to close an open modal.
+ *
+ * Returns nothing.
+ */
 function wireBlueEvents() {
   const nameInput = document.getElementById('laydown-name');
   nameInput.addEventListener('input', () => {
@@ -678,7 +920,7 @@ function wireBlueEvents() {
   document.getElementById('import-laydown-input').addEventListener('change', e => {
     const file = e.target.files[0];
     if (file) importLaydownFile(file);
-    e.target.value = '';
+    e.target.value = '';   // reset, so choosing the same file again fires `change`
   });
 
   document.addEventListener('keydown', e => {
@@ -688,6 +930,15 @@ function wireBlueEvents() {
   });
 }
 
+/**
+ * Page start (DOMContentLoaded): load the catalogs, restore the saved draft,
+ * draw the page and wire the events. On the first visit (no saved draft) it
+ * loads data/defaults.json into the draft.
+ *
+ * @returns {Promise<void>}
+ * Returns nothing. Sets the window._blue* test hooks last; _blueReady = true
+ * tells the tests the page is ready.
+ */
 async function initBlue() {
   await loadCatalogs();
   const hadDraft = restoreBlue();

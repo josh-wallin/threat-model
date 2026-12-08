@@ -4,13 +4,24 @@
  *
  * These pin the generated defaults to the legacy behaviour they were derived
  * from, so a regenerated or hand-tuned table that changes outcomes is caught.
+ *
+ * Runs in: Vitest (`npm test`).
+ * Fixtures: the config from buildRealConfig() in tests/setup.js (the shipped
+ * catalogs, Pk table and doctrine, with a constant rng of 0.5). The shipped
+ * tier multipliers are all 1, so no tier roll changes the numbers.
+ * Defense entries are made with mkDef(). Magazine sizes used below come from
+ * data/defenses.json (standard_loadout per battery): Patriot 12, THAAD 48,
+ * Cheongung II 32, F-15E patrol 200.
  */
 
 import { describe, it, expect } from 'vitest';
 import { runSimulationCore, allEngagements, buildRealConfig, systemThreatTypes, mkDef, extractMag } from './setup.js';
 
-const cfg = buildRealConfig();
+const cfg = buildRealConfig();   // shared by all tests; the engine does not change it
 
+// Static checks of the shipped data: no normalizer warnings, a dense Pk table,
+// expected catalog sizes, and values that the generator script must keep
+// (VAMPIRE clone of IFPC-2, F-15I patrol insert and lock, legacy Pk values).
 describe('shipped data files', () => {
 
   it('load with no warnings', () => {
@@ -22,6 +33,7 @@ describe('shipped data files', () => {
     const systems   = Object.keys(cfg.defenseCatalog);
     const platforms = Object.keys(cfg.platformCatalog);
     for (const s of systems) for (const p of platforms) expect(cfg.pkTable.cells[s][p]).toBeDefined();
+    // Update these counts when a system or platform is added to the data files.
     expect(systems.length).toBe(24);
     expect(platforms.length).toBe(23);
   });
@@ -85,6 +97,8 @@ describe('shipped data files', () => {
   });
 });
 
+// The Dubai worked example: 10 Fateh-110 (srbm) and 50 Shahed-136 (drone)
+// against five entries, with the expected numbers of each result row.
 describe('Dubai worked example on shipped data (deterministic tiers)', () => {
   // Same laydown as the control-flow document's example: own Patriot (6 units)
   // plus Jebel Ali Patriot and Cheongung II, Fujairah Patriot, Abu Dhabi THAAD.
@@ -97,6 +111,8 @@ describe('Dubai worked example on shipped data (deterministic tiers)', () => {
   ];
   const manifest = [{ platformId: 'fateh_110', count: 10 }, { platformId: 'shahed_136', count: 50 }];
 
+  // THAAD is the first deployed system in the srbm doctrine list (aegis_sm3 is
+  // not deployed). Magazine 48: 10 × 2 = 20 used, 28 left.
   it('kills all 10 SRBMs with THAAD at 2 shots each', () => {
     const r = runSimulationCore(manifest, defenses, {}, {}, cfg);
     const srbm = r.byThreatType.find(t => t.threatType === 'srbm');
@@ -104,6 +120,10 @@ describe('Dubai worked example on shipped data (deterministic tiers)', () => {
     expect(srbm.platforms[0].engagements[0]).toMatchObject({ systemId: 'thaad', killed: 10, interceptorsUsed: 20, magazineRemaining: 28 });
   });
 
+  // Patriot against shahed_136: per-shot Pk 0.4687 × 3 shots → P = 0.85.
+  // Each Patriot entry (6 batteries × 12) has 72 interceptors: 72 / 3 = 24 engaged.
+  // Entries of one system engage in laydown order; Cheongung II comes after
+  // Patriot in the drone doctrine.
   it('runs the drone pass at the deterministic 0.85 engagement Pk', () => {
     const r = runSimulationCore(manifest, defenses, {}, {}, cfg);
     const drone = r.byThreatType.find(t => t.threatType === 'drone');
@@ -111,20 +131,24 @@ describe('Dubai worked example on shipped data (deterministic tiers)', () => {
     expect(rows).toEqual([
       ['dubai_d1',          20, 0,  null],     // 24 engaged × 0.85 = 20.4 → 20
       ['jebel_ali_port_d1', 20, 0,  null],     // 30 in, 24 engaged → 20
-      ['fujairah_port_d1',   9, 42, null],     // 10 in, all engaged → 8.5 → 9
-      ['jebel_ali_port_d2',  1, 29, null]      // 1 in → 0.85 → 1
+      ['fujairah_port_d1',   9, 42, null],     // 10 in, all engaged → 8.5 → 9; 72 − 30 = 42
+      ['jebel_ali_port_d2',  1, 29, null]      // 1 in → 0.85 → 1; 32 − 3 = 29
     ]);
     expect(drone.finalCount).toBe(0);
     expect(r.totalIn).toBe(60);
     expect(r.totalOut).toBe(0);
   });
 
+  // The drone doctrine does not list THAAD, so the drone pass has no THAAD row
+  // at all (the assertion checks for no row, not for a "Cannot engage" row).
   it('THAAD gets a "Cannot engage" row against drones (listed for mrbm/srbm only)', () => {
     const r = runSimulationCore(manifest, defenses, {}, {}, cfg);
     const drone = r.byThreatType.find(t => t.threatType === 'drone');
     expect(drone.platforms[0].engagements.some(e => e.systemId === 'thaad')).toBe(false);
   });
 
+  // The first run empties dubai_d1 (72 used), so in the second run it has
+  // 0 interceptors and some drones get through.
   it('carries magazine into a second run', () => {
     const r1 = runSimulationCore(manifest, defenses, {}, {}, cfg);
     const r2 = runSimulationCore(manifest, defenses, extractMag(r1), {}, cfg);
@@ -134,7 +158,9 @@ describe('Dubai worked example on shipped data (deterministic tiers)', () => {
   });
 });
 
+// The patrol model on shipped data: F-15E patrol (cap 20, pLow 0.5, 1 shot).
 describe('shared patrol asset on shipped data', () => {
+  // 20 at Pk 1 + 30 at 0.5 = 35 killed; 50 engaged × 1 shot = 50 used.
   it('F-15E kills the first 20 at pk 1 and half of the rest', () => {
     const r = runSimulationCore([{ platformId: 'shahed_136', count: 50 }], [mkDef('shared_f15e_patrol', 'f15e_patrol', 1)], {}, {}, cfg);
     expect(allEngagements(r)[0]).toMatchObject({ systemId: 'f15e_patrol', killed: 35, interceptorsUsed: 50, model: 'patrol' });

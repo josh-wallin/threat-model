@@ -30,6 +30,7 @@
   transition: border-color 0.15s;
 }
 
+/* updateCounts() adds .has-systems to a column with at least one system */
 .dc-col.has-systems { border-color: var(--border); }
 
 /* ── Column header (drag handle for the processing order) ─────────────────── */
@@ -50,6 +51,7 @@
   user-select: none;
 }
 
+/* Place each header part in its grid area */
 .dc-col-head .dc-grip { grid-area: grip; }
 .dc-col-order         { grid-area: order; justify-self: start; }
 .dc-col-title         { grid-area: title; }
@@ -105,6 +107,7 @@
 
 .dc-empty { padding: 6px 0; }
 
+/* System card; buildCard() sets --tier-color (the left stripe) inline */
 .dc-card {
   display: flex;
   align-items: center;
@@ -159,6 +162,7 @@
 .dc-add-slot:not(:disabled):hover { color: var(--accent); border-color: var(--accent); }
 .dc-add-slot:disabled { cursor: default; opacity: 0.5; }
 
+/* Inline picker opened by openPicker(): a system list with Add and Cancel */
 .dc-picker {
   display: flex;
   flex-direction: column;
@@ -173,6 +177,7 @@
 
 /* ── Drag state ───────────────────────────────────────────────────────────── */
 
+/* startPointerDrag() adds .is-dragging to <body> while a drag is active */
 body.is-dragging { cursor: grabbing; }
 body.is-dragging .dc-card, body.is-dragging .dc-col-head { cursor: grabbing; }
 
@@ -194,6 +199,7 @@ body.is-dragging .dc-card, body.is-dragging .dc-col-head { cursor: grabbing; }
 .dc-col.drag-ghost { background: var(--bg-card); border-color: var(--accent); }
 .dc-card.drag-ghost { border-color: var(--accent); }
 
+/* Gap element that holds the dragged item's place; same size as the item */
 .dc-card-placeholder,
 .dc-col-placeholder {
   flex: 0 0 auto;

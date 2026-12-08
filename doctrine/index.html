@@ -8,11 +8,14 @@
        (/threat-model/doctrine/) or a local static server. -->
   <base href="../">
   <title>Doctrine Builder</title>
+  <!-- style.css: styles shared with the tool; doctrine.css: styles for this page only -->
   <link rel="stylesheet" href="css/style.css">
   <link rel="stylesheet" href="css/doctrine.css">
 </head>
 <body>
 
+  <!-- Page header: title, doctrine name field and action buttons.
+       doctrine.js wireDoctrineEvents() attaches the button handlers by id. -->
   <header>
     <div class="header-content">
       <div class="header-title">
@@ -38,6 +41,7 @@
     <p class="empty-state">Loading doctrine…</p>
   </main>
 
+  <!-- Notice: the draft stays on this page. Export it, then use Import Doctrine in the tool. -->
   <div class="storage-notice">
     ⚠ This draft is saved in browser <code>localStorage</code> under its own key and
     <strong>does not change</strong> the Strike Assessment Tool's active doctrine, laydown, or history.
@@ -55,6 +59,7 @@
     </div>
   </div>
 
+  <!-- Hidden file picker; the "Import Doctrine…" button opens it (doctrine.js) -->
   <input type="file" id="import-doctrine-input" accept=".json" style="display:none">
 
   <!-- Scripts — load in dependency order -->

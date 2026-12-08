@@ -9,17 +9,25 @@
 # Runs every hour and on demand (Actions → "Sync default laydown from Box" →
 # Run workflow). An invalid file fails the run and changes nothing; the
 # laydown already live stays live.
+#
+# The validation rules are in scripts/sync-laydown.js (see its header).
+# Flow: checkout → Node → fetch and validate (writes data/defaults.json only
+# when the laydown changed) → commit and push → request a Pages build.
 name: Sync default laydown from Box
 
+# Triggers: a schedule and a manual "Run workflow" button.
 on:
   schedule:
     - cron: '17 * * * *'     # hourly, at :17 past
   workflow_dispatch:
 
+# Permissions of the GITHUB_TOKEN for this workflow only.
 permissions:
   contents: write            # commit data/defaults.json
   pages: write               # request a GitHub Pages rebuild
 
+# Only one sync runs at a time. A new run waits; it does not cancel the
+# running one, so a push is never cut off half-way.
 concurrency:
   group: sync-laydown
   cancel-in-progress: false
@@ -28,12 +36,21 @@ jobs:
   sync:
     runs-on: ubuntu-latest
     steps:
+      # Gets the repository at the branch the workflow runs on (the default
+      # branch for scheduled runs), with credentials that allow a push.
       - uses: actions/checkout@v4
 
+      # Node 20 has the global fetch() that sync-laydown.js uses. The script
+      # imports only Node built-ins, so no `npm install` is needed.
       - uses: actions/setup-node@v4
         with:
           node-version: 20
 
+      # Downloads the laydown from Box and validates it. On success with
+      # changes it writes data/defaults.json and the commit message file, and
+      # sets the step output `changed=true`. On a validation failure it exits
+      # with code 1, which fails the run. The secret goes only into an
+      # environment variable; the script never prints it.
       - name: Fetch and validate the Box laydown
         id: sync
         env:
@@ -45,6 +62,8 @@ jobs:
           fi
           node scripts/sync-laydown.js "$BOX_LAYDOWN_URL" --summary "$RUNNER_TEMP/commit-message.txt"
 
+      # Runs only when the laydown changed. Commits data/defaults.json as the
+      # github-actions bot, with the per-target change list as the message.
       - name: Commit and push
         if: steps.sync.outputs.changed == 'true'
         run: |
@@ -54,6 +73,9 @@ jobs:
           git commit -F "$RUNNER_TEMP/commit-message.txt"
           git push
 
+      # Runs only when the laydown changed. Asks GitHub Pages to rebuild the
+      # site, in case the bot's push does not start a build by itself.
+      # A failure here gives a warning only; the run still passes.
       - name: Rebuild the site
         if: steps.sync.outputs.changed == 'true'
         env:

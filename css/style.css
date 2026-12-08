@@ -1,3 +1,16 @@
+/*
+ * css/style.css — the main stylesheet of the Strike Assessment Tool.
+ *
+ * Loaded by: index.html (the main tool page) and the builder pages
+ * blue/, red/, pk/ and doctrine/ (pk/ and doctrine/ add their own sheets).
+ * The rules use the colour and font variables in :root. Classes that the
+ * scripts build at run time (for example threat-${type}, threat-row-${type},
+ * threat-section-${type}) take the threat type id as a suffix.
+ * Order: base and header, main tool panels, defense cards, attack builder,
+ * results, overrides, dialogs, print (PDF export), responsive rules, then the
+ * builder pages and later additions (manifest layers, attrition, CAP moves,
+ * outside-doctrine engagements).
+ */
 /* ── Reset & base ───────────────────────────────────────────────────────── */
 
 *, *::before, *::after {
@@ -6,6 +19,7 @@
   padding: 0;
 }
 
+/* Design tokens: colours, radii, shadow and fonts for every page */
 :root {
   --bg:          #0d1117;
   --bg-panel:    #161b22;
@@ -114,6 +128,7 @@ header {
 
 .hc-col > .btn { width: 100%; line-height: 18px; }   /* links and buttons the same height */
 
+/* Header badges: Laydown and Attack name indicators */
 .laydown-indicator {
   display: flex;
   align-items: center;
@@ -219,6 +234,7 @@ header {
   min-height: calc(100vh - 58px - 36px);
 }
 
+/* The two panels and their title bars */
 .panel {
   padding: 20px;
   border-right: 1px solid var(--border);
@@ -246,6 +262,7 @@ header {
   color: var(--text-dim);
 }
 
+/* Section headers inside a panel: title on the left, buttons on the right */
 .section-header {
   display: flex;
   align-items: center;
@@ -315,6 +332,7 @@ header {
   flex-shrink: 0;
 }
 
+/* Shared look of select boxes and text / number inputs */
 select, input[type="number"], input[type="text"] {
   width: 100%;
   background: var(--bg-input);
@@ -432,6 +450,7 @@ select option, select optgroup {
   color: var(--text-dim);
 }
 
+/* Defense tier label and coloured tier dot */
 .tier-badge {
   display: inline-block;
   padding: 2px 8px;
@@ -596,6 +615,7 @@ select option, select optgroup {
 .btn-toggle-defense.is-disabled { color: var(--success, #4ade80); }
 .btn-toggle-defense.is-disabled:hover { color: var(--success, #4ade80); background: color-mix(in srgb, var(--success, #4ade80) 12%, transparent); }
 
+/* Parts of a defense card: header, body, name, quantity, notes, threat chips */
 .defense-card-header {
   display: flex;
   justify-content: space-between;
@@ -637,6 +657,7 @@ select option, select optgroup {
   gap: 2px;
 }
 
+/* Magazine line on a defense card: loaded count, used / expended, reserve chips */
 .defense-card-mag {
   display: flex;
   align-items: center;
@@ -668,6 +689,7 @@ select option, select optgroup {
   margin-bottom: 4px;
 }
 
+/* Click-to-edit magazine count on defense cards */
 .mag-count-editable {
   cursor: text;
   border-bottom: 1px dashed var(--border);
@@ -723,6 +745,7 @@ select option, select optgroup {
 .qty-count-input::-webkit-inner-spin-button,
 .qty-count-input::-webkit-outer-spin-button { -webkit-appearance: none; }
 
+/* Row that holds the "+ Add Defense System" button */
 .defense-controls {
   margin-top: 10px;
   display: flex;
@@ -780,6 +803,7 @@ select option, select optgroup {
   margin-bottom: 12px;
 }
 
+/* One manifest row per platform; the left border colour shows the threat type */
 .manifest-row {
   display: flex;
   align-items: center;
@@ -796,6 +820,7 @@ select option, select optgroup {
 .manifest-row.threat-row-ballistic_missile { border-left: 3px solid #e07b39; }
 .manifest-row.threat-row-hypersonic        { border-left: 3px solid #d4b84f; }
 
+/* Coloured dot before the platform name, by threat type */
 .manifest-dot {
   width: 9px;
   height: 9px;
@@ -822,6 +847,7 @@ select option, select optgroup {
 .manifest-type-label { font-size: 10px; color: var(--text-dim); opacity: 0.7; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .manifest-country { font-size: 11px; color: var(--text-dim); flex-shrink: 0; }
 
+/* Manifest count and total (no current script uses .manifest-count-ctrl) */
 .manifest-count-ctrl {
   display: flex;
   align-items: center;
@@ -847,6 +873,7 @@ select option, select optgroup {
   margin-top: 2px;
 }
 
+/* "▶ Simulate Attack" and "+ Add to Queue" buttons */
 .simulate-controls {
   margin-top: 12px;
   margin-bottom: 12px;
@@ -879,6 +906,7 @@ select option, select optgroup {
   flex-direction: column;
 }
 
+/* One staged attack in the queue: number, target, manifest, controls */
 .queue-entry {
   display: flex;
   align-items: center;
@@ -973,6 +1001,7 @@ select option, select optgroup {
   margin-bottom: 12px;
 }
 
+/* Summary banner parts: target, meta line, counts, threat chips */
 .summary-header {
   display: flex;
   justify-content: space-between;
@@ -1083,6 +1112,7 @@ select option, select optgroup {
   gap: 4px;
 }
 
+/* Detail rows of the older layer result cards (no current script uses these classes) */
 .detail-row {
   display: flex;
   justify-content: space-between;
@@ -1118,6 +1148,7 @@ select option, select optgroup {
 .detail-note   { color: var(--text-dim); font-style: italic; font-size: 11px; }
 .detail-note-text { color: var(--text-dim); font-size: 11px; }
 
+/* Footer of the older layer result cards: threats in → threats out (not used now) */
 .result-layer-footer {
   display: flex;
   align-items: center;
@@ -1199,6 +1230,7 @@ select option, select optgroup {
 }
 .engagement-row:last-of-type { border-bottom: none; }
 
+/* Engagement row parts: system column, stats column, interceptors used */
 .eng-system {
   display: flex;
   align-items: baseline;
@@ -1365,6 +1397,7 @@ select option, select optgroup {
   font-size: 12px;
 }
 
+/* Labels, hints and number inputs of the override form */
 .override-edit-label {
   font-size: 11px;
   color: var(--text-dim);
@@ -1378,6 +1411,7 @@ select option, select optgroup {
   white-space: nowrap;
 }
 
+/* Reserve-chip use and shortfall notes on a result row (interceptors used override) */
 .eng-reserve,
 .eng-short {
   font-size: 11px;
@@ -1459,6 +1493,7 @@ select option, select optgroup {
 
 .results-final { margin-top: 4px; }
 
+/* Final result banner: all killed, none killed, or partial */
 .final-result {
   border-radius: var(--radius-lg);
   padding: 18px 20px;
@@ -1954,6 +1989,7 @@ select option, select optgroup {
 .history-entry--reload .history-entry-indicator { color: var(--success); }
 .history-entry--reload .history-entry-label     { color: var(--success); }
 
+/* Parts of a history entry: cursor indicator, label, badge, attack, stats */
 .history-entry-indicator {
   font-size: 13px;
   color: var(--text-dim);
@@ -2046,6 +2082,7 @@ select option, select optgroup {
    .manifest-row, .badge, .modal-* and .toast styles above.
    ══════════════════════════════════════════════════════════════════════════ */
 
+/* Builder header: file name field and controls */
 .builder-controls {
   flex-wrap: wrap;
   align-items: center;
@@ -2253,6 +2290,7 @@ select option, select optgroup {
   font-family: var(--font-mono);
 }
 
+/* Builder form helpers: two-column form row and a light label hint */
 .form-row-2 {
   display: grid;
   grid-template-columns: 1fr 1fr;
@@ -2373,6 +2411,7 @@ select option, select optgroup {
 .red-add-row .form-group { margin-bottom: 0; }
 .red-add-row .quantity-field { flex: 1; }
 
+/* Red builder: fewer attack columns on narrower screens */
 @media (max-width: 1400px) {
   .attack-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
 }
@@ -2504,6 +2543,7 @@ select option, select optgroup {
   border-bottom: 1px solid var(--border-soft);
   font-size: 12px;
 }
+/* Tag and system picker for an engagement outside the doctrine */
 .off-doctrine-tag {
   display: inline-flex;
   align-items: center;

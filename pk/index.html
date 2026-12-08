@@ -8,11 +8,14 @@
        (/threat-model/pk/) or a local static server. -->
   <base href="../">
   <title>Pk Table Builder</title>
+  <!-- style.css: styles shared with the tool; pk.css: styles for this page only -->
   <link rel="stylesheet" href="css/style.css">
   <link rel="stylesheet" href="css/pk.css">
 </head>
 <body>
 
+  <!-- Page header: title, table name field and action buttons.
+       pk.js wirePkEvents() attaches the button handlers by id. -->
   <header>
     <div class="header-content">
       <div class="header-title">
@@ -57,6 +60,7 @@
     </div>
   </main>
 
+  <!-- Notice: the draft stays on this page. Export it, then use Import Pk Table in the tool. -->
   <div class="storage-notice">
     ⚠ This draft is saved in browser <code>localStorage</code> under its own key and
     <strong>does not change</strong> the Strike Assessment Tool's active Pk table.
@@ -74,6 +78,7 @@
     </div>
   </div>
 
+  <!-- Hidden file picker; the "Import Pk Table…" button opens it (pk.js) -->
   <input type="file" id="import-pk-input" accept=".json" style="display:none">
 
   <!-- Scripts — load in dependency order -->

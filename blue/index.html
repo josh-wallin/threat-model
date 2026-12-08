@@ -12,6 +12,9 @@
 </head>
 <body>
 
+  <!-- Page header: title, laydown name, and the page buttons (Load Default
+       Laydown, Import Laydown…, Clear All, Export Laydown, back to the tool).
+       blue.js wires the buttons in wireBlueEvents(). -->
   <header>
     <div class="header-content">
       <div class="header-title">
@@ -19,6 +22,7 @@
         <p class="header-sub">Blue Team — Build &amp; Export a Defensive Laydown</p>
       </div>
       <div class="header-controls builder-controls">
+        <!-- Laydown name: written to the exported file; blank = timestamped name -->
         <div class="builder-name-field">
           <label for="laydown-name">Laydown name</label>
           <input type="text" id="laydown-name" placeholder="blue_laydown_[date]_[time]" autocomplete="off">
@@ -39,6 +43,7 @@
     <p class="empty-state">Loading targets…</p>
   </main>
 
+  <!-- Footer notice: the draft is stored apart from the main tool -->
   <div class="storage-notice">
     ⚠ This draft is saved in browser <code>localStorage</code> under its own key and
     <strong>does not change</strong> the Strike Assessment Tool's targets, defenses, or history.
@@ -56,6 +61,7 @@
     </div>
   </div>
 
+  <!-- Hidden file picker, opened by the "Import Laydown…" button -->
   <input type="file" id="import-laydown-input" accept=".json" style="display:none">
 
   <!-- Scripts — load in dependency order -->

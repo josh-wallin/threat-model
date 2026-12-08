@@ -19,6 +19,28 @@
  *
  * <output-dir> must contain the individual PDFs and sim_data.json produced by
  * batch-sim.js.  <damage-levels.xlsx> is the colored results spreadsheet.
+ * No npm script runs it. No options.
+ *
+ * Inputs:
+ *   <output-dir>/<laydown>__<attack>.pdf  content pages (from npm run batch);
+ *       the old title__*.pdf pages are NOT used: new title pages are made here
+ *   <output-dir>/sim_data.json  "<laydown>__<attack>" → [{ targetId,
+ *       interceptors: { us, allied }, magazineExhausted: [...] }]
+ *   <damage-levels.xlsx>  first sheet: column A = "<laydown file stem> / <attack name>";
+ *       one column per target (COLUMN_TO_TARGET). The cell FILL COLOR gives
+ *       the damage level; the cell TEXT is "<attack composition> → <penetrators>"
+ *   data/batch/attacks/strategy_*.json  `attacks[].narratives[level]` text
+ *   data/targets.json  target coordinates for the map
+ *
+ * Output: <output-dir>/combined_with_narratives_update.pdf
+ *
+ * Runs in: Node script. Needs Playwright Chromium (npx playwright install
+ * chromium) and the `unzip` command.
+ *
+ * Status: ONE-OFF report step (June 2026 batch report). It is not part of the
+ * normal workflow. It replaces scripts/add-narratives.js. The attack names,
+ * column names and tracked systems are fixed to the five June 2026
+ * strategies; a new report with other files needs new mappings.
  */
 
 import { execSync }                         from 'child_process';
@@ -31,19 +53,28 @@ import { chromium }                         from 'playwright';
 import { PDFDocument, PDFName,
          PDFString, PDFNumber }             from 'pdf-lib';
 import XLSXModule                           from 'xlsx';
-const XLSX = XLSXModule;
+const XLSX = XLSXModule;   // xlsx is a CommonJS package: use its default export
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT      = path.join(__dirname, '..');
 
 // ── Tracked interceptor systems ───────────────────────────────────────────────
+// Only these systems appear in the "Interceptors Expended" tables, in this order.
 
 const TRACKED   = ['thaad', 'patriot', 'aegis_sm2', 'aegis_sm3', 'aegis_sm6'];
 const SYS_LABEL = { thaad: 'THAAD', patriot: 'Patriot', aegis_sm2: 'SM-2', aegis_sm3: 'SM-3', aegis_sm6: 'SM-6' };
 
 // ── Name formatting ───────────────────────────────────────────────────────────
 
+/**
+ * Turns a laydown file stem into a report title:
+ * "strategy_2_us_allied_bases_merged" → "U.S. Allied Bases (Strategy 2)".
+ *
+ * @param {string} stem  laydown file name without ".json"
+ * @returns {string} the title; the stem itself when it does not match strategy_<n>_<words>
+ */
 function formatLaydownName(stem) {
+  // strategy_<number>_<words>, with an optional "_merged" suffix (lazy match keeps it out).
   const m = stem.match(/^strategy_(\d+)_(.+?)(?:_merged)?$/i);
   if (!m) return stem;
   const num  = m[1];
@@ -61,13 +92,21 @@ const ATTACK_STRATEGY_NUM = {
   'U.S. Military Targets':   4,
   'Commercial Shipping':     5,
 };
+/**
+ * Adds the strategy number to an attack name: "Double Tap" → "Double Tap (Strategy 2)".
+ *
+ * @param {string} name  attack name as in the spreadsheet
+ * @returns {string} the title; `name` unchanged when it is not in ATTACK_STRATEGY_NUM
+ */
 function formatAttackName(name) {
   const n = ATTACK_STRATEGY_NUM[name];
   return n != null ? `${name} (Strategy ${n})` : name;
 }
 
 // ── Static mappings ───────────────────────────────────────────────────────────
+// Copies of the tables in add-narratives.js and verify-narratives.js; keep them the same.
 
+// ARGB fill color (from xlsx XML) → damage level label
 const ARGB_TO_LEVEL = {
   'FF00B050': 'None',
   'FFFFFF00': 'Mild',
@@ -75,6 +114,7 @@ const ARGB_TO_LEVEL = {
   'FFFF0000': 'Severe',
 };
 
+// Attack name (spreadsheet row label) → attack file stem in data/batch/attacks/
 const ATTACK_FILE_STEMS = {
   'Economic Hardship':       'strategy_1_economic_hardship',
   'Double Tap':              'strategy_2_double_tap',
@@ -83,6 +123,7 @@ const ATTACK_FILE_STEMS = {
   'Commercial Shipping':     'strategy_5_commercial_shipping',
 };
 
+// Spreadsheet column header → targetId
 const COLUMN_TO_TARGET = {
   'Dubai':                      'dubai',
   'Riyadh':                     'riyadh',
@@ -107,6 +148,7 @@ const COLUMN_TO_TARGET = {
   'Shuaiba Port':               'shuaiba_port',
 };
 
+// targetId → name shown on the narrative page
 const TARGET_DISPLAY = {
   dubai:                 'Dubai',
   riyadh:                'Riyadh — International Airport',
@@ -132,13 +174,24 @@ const TARGET_DISPLAY = {
 };
 
 // ── Color extraction ──────────────────────────────────────────────────────────
+// The xlsx library does not give fill colors for this file, so the workbook
+// is unzipped and styles.xml + sheet1.xml are read directly.
 
+/**
+ * Reads the damage level of every colored cell on the first worksheet.
+ * Chain: cell style index (s="…") → cellXfs entry → fillId → fill fgColor ARGB → level.
+ *
+ * @param {string} xlsxPath  path to the damage-levels workbook
+ * @returns {Map<string, string>} cell address ("B2") → level ("None" … "Severe")
+ */
 function extractCellLevels(xlsxPath) {
   const tmpDir = mkdtempSync(path.join(tmpdir(), 'upd-narratives-'));
+  // Extracts to a new temporary folder; the folder is not deleted afterwards.
   execSync(`unzip -o "${xlsxPath}" -d "${tmpDir}"`, { stdio: 'ignore' });
 
   const stylesXml = readFileSync(path.join(tmpDir, 'xl', 'styles.xml'), 'utf8');
 
+  // fills[i] = ARGB of fill i, or null when it has no rgb foreground color.
   const fills = [];
   const fillRe = /<fill>([\s\S]*?)<\/fill>/g;
   let fm;
@@ -147,6 +200,7 @@ function extractCellLevels(xlsxPath) {
     fills.push(fg ? fg[1].toUpperCase() : null);
   }
 
+  // xfs[i] = fillId of cell format i (from <cellXfs> only, not <cellStyleXfs>).
   const xfs = [];
   const cxMatch = stylesXml.match(/<cellXfs[^>]*>([\s\S]*?)<\/cellXfs>/);
   if (cxMatch) {
@@ -158,6 +212,7 @@ function extractCellLevels(xlsxPath) {
   const sheetXml = readFileSync(
     path.join(tmpDir, 'xl', 'worksheets', 'sheet1.xml'), 'utf8');
   const cellLevels = new Map();
+  // Matches a <c …> start tag with r="<address>" and, after it, s="<style index>".
   const cellRe = /<c\b[^>]*\br="([A-Z]+\d+)"[^>]*\bs="(\d+)"[^>]*>/g;
   let cm;
   while ((cm = cellRe.exec(sheetXml)) !== null) {
@@ -167,7 +222,14 @@ function extractCellLevels(xlsxPath) {
   return cellLevels;
 }
 
+/**
+ * Converts a 0-based column index to spreadsheet letters (0 → A, 25 → Z, 26 → AA).
+ *
+ * @param {number} idx  0-based column index
+ * @returns {string} the column letters
+ */
 function colLetters(idx) {
+  // Bijective base 26: there is no zero digit, so subtract 1 before each step.
   let n = idx + 1, result = '';
   while (n > 0) {
     const rem = (n - 1) % 26;
@@ -198,6 +260,15 @@ const COUNTRY_POLYS = [
 
 // ── Map SVG ───────────────────────────────────────────────────────────────────
 
+/**
+ * Draws a small locator map (230 × 185 px SVG) with one numbered circle per
+ * attacked target. The view fits the points (at least 4° each way, plus 22%
+ * margin), uses a plain lon/lat projection, and pushes overlapping circles
+ * apart, with a dashed leader line to the true position.
+ *
+ * @param {Array<{num: number, lat: number, lon: number}>} points  degrees
+ * @returns {string} the SVG markup, or '' when there are no points
+ */
 function buildMapSvg(points) {
   // points: [{ num, lat, lon }]
   if (!points.length) return '';
@@ -222,6 +293,8 @@ function buildMapSvg(points) {
   const mx = 14; // inner margin
   const R  = 12; // circle radius
 
+  // Linear (equirectangular) mapping to the inner box; y is flipped (north at the top).
+  // The two axes have different scales, so shapes are stretched.
   const toX = lon => ((lon - lonMin) / (lonMax - lonMin)) * (W - 2*mx) + mx;
   const toY = lat => H - mx - ((lat - latMin) / (latMax - latMin)) * (H - 2*mx);
 
@@ -234,6 +307,8 @@ function buildMapSvg(points) {
   const CLAMP_X = [mx + R, W - mx - R];
   const CLAMP_Y = [mx + R, H - mx - R];
 
+  // Up to 80 passes: each overlapping pair moves apart, half the overlap
+  // (+0.5 px) each, along the line between them. Stops early when nothing moves.
   for (let iter = 0; iter < 80; iter++) {
     let moved = false;
     for (let i = 0; i < pos.length; i++) {
@@ -242,6 +317,7 @@ function buildMapSvg(points) {
         let dy = pos[j].y - pos[i].y;
         let dist = Math.sqrt(dx * dx + dy * dy);
         if (dist < MIN_DIST) {
+          // Two points at the same place: push them apart horizontally.
           if (dist < 0.01) { dx = MIN_DIST; dy = 0; dist = MIN_DIST; }
           const push = (MIN_DIST - dist) / 2 + 0.5;
           const nx = dx / dist, ny = dy / dist;
@@ -269,6 +345,7 @@ function buildMapSvg(points) {
 
   // ── Grid lines every 5° ───────────────────────────────────────────────────
   const grid = [];
+  // First multiple of 5° inside the view.
   const lat0 = Math.ceil(latMin / 5) * 5;
   const lon0 = Math.ceil(lonMin / 5) * 5;
   for (let lat = lat0; lat <= latMax; lat += 5) {
@@ -288,7 +365,7 @@ function buildMapSvg(points) {
     const dx = pos[i].x - geo[i].gx;
     const dy = pos[i].y - geo[i].gy;
     const moved = Math.sqrt(dx*dx + dy*dy);
-    if (moved > 4) {
+    if (moved > 4) {   // pixels: draw a leader only for a visible shift
       // Small anchor dot at true position
       leaders.push(`<circle cx="${geo[i].gx.toFixed(1)}" cy="${geo[i].gy.toFixed(1)}" r="3" fill="#b52b2b" opacity="0.55"/>`);
       // Line from true position to deconflicted circle edge
@@ -322,7 +399,15 @@ function buildMapSvg(points) {
 
 // ── HTML builders ─────────────────────────────────────────────────────────────
 
+/**
+ * Builds the HTML of one title page (laydown title above attack title, same size).
+ *
+ * @param {string} laydownFormatted  from formatLaydownName()
+ * @param {string} attackFormatted   from formatAttackName()
+ * @returns {string} a full HTML document for Chromium to print
+ */
 function buildTitlePageHtml(laydownFormatted, attackFormatted) {
+  // Minimal HTML escape (& < >); enough for element text.
   const esc = s => s.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
   return `<!DOCTYPE html>
 <html>
@@ -396,9 +481,18 @@ function buildTitlePageHtml(laydownFormatted, attackFormatted) {
 </html>`;
 }
 
+/**
+ * Builds the HTML of the narrative page(s) for one laydown × attack pair:
+ * the locator map, one numbered block per target, and a totals table.
+ *
+ * @param {string} laydownFormatted  laydown title
+ * @param {string} attackFormatted   attack title
+ * @param {Array<Object>} items      one per target, in attack-file order (shape below)
+ * @returns {string} a full HTML document, letter size, for Chromium to print
+ */
 function buildNarrativeHtml(laydownFormatted, attackFormatted, items) {
   // items: { displayName, level, text, attackComposition, penetrators,
-  //          interceptors: { us:{}, allied:{} }, lat, lon }
+  //          interceptors: { us:{}, allied:{} }, magazineExhausted: [], lat, lon }
   const esc = s => String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
 
   // Totals across all targets
@@ -410,12 +504,13 @@ function buildNarrativeHtml(laydownFormatted, attackFormatted, items) {
       totals.allied[sys] = (totals.allied[sys] || 0) + cnt;
   }
 
-  // Map SVG
+  // Map SVG. A target with no coordinates is drawn at 0°N 0°E.
   const mapSvg = buildMapSvg(
     items.map((item, i) => ({ num: i + 1, lat: item.lat ?? 0, lon: item.lon ?? 0 }))
   );
 
-  // Interceptor table for a single item
+  // Interceptor table for a single item: U.S. and Allied rows × TRACKED columns.
+  // Returns '' when no tracked system fired.
   function intTable(interceptors) {
     const hasAny = TRACKED.some(s =>
       (interceptors?.us?.[s] || 0) + (interceptors?.allied?.[s] || 0) > 0);
@@ -558,9 +653,22 @@ function buildNarrativeHtml(laydownFormatted, attackFormatted, items) {
 
 // ── PDF bookmarks (3 levels: laydown > attack > Damage Narratives) ────────────
 
+/**
+ * Adds the 3-level bookmark tree to the PDF and opens the PDF with the
+ * bookmarks panel shown. pdf-lib has no outline API, so the outline
+ * dictionaries are built by hand. Same as addOutlines() in add-narratives.js,
+ * but with the formatted labels.
+ * Every group must have at least one attack, and every page index must exist.
+ *
+ * @param {PDFDocument} pdfDoc  the combined document; changed in place
+ * @param {Array<{laydownLabel: string, attacks: Array<{attackLabel: string,
+ *   titlePageIdx: number, narrativePageIdx: number}>}>} groups
+ * Returns nothing. Sets /Outlines and /PageMode on the document catalog.
+ */
 function addOutlines(pdfDoc, groups) {
   const ctx   = pdfDoc.context;
   const pages = pdfDoc.getPages();
+  // Destination: show page `idx`, scaled to fit the window.
   const dest  = idx => ctx.obj([pages[idx].ref, PDFName.of('Fit')]);
 
   const laydownRefs = groups.map(group => {
@@ -579,8 +687,9 @@ function addOutlines(pdfDoc, groups) {
         Dest:   dest(atk.titlePageIdx),
         First:  narRef,
         Last:   narRef,
-        Count:  PDFNumber.of(-1),
+        Count:  PDFNumber.of(-1),   // negative = collapsed
       }));
+      // The parent object did not exist when the child was made; link it now.
       ctx.lookup(narRef).set(PDFName.of('Parent'), atkRef);
       return { atkRef, narRef };
     });
@@ -627,6 +736,14 @@ function addOutlines(pdfDoc, groups) {
 
 // ── Main ──────────────────────────────────────────────────────────────────────
 
+/**
+ * Builds combined_with_narratives_update.pdf: for each spreadsheet row
+ * (laydown × attack), a new title page, the content pages and the narrative
+ * page(s), padded to an even page count, then the bookmarks.
+ *
+ * @returns {Promise<void>} Returns nothing. Writes the PDF to <output-dir>;
+ *   exits with code 1 on bad arguments or a missing sim_data.json.
+ */
 async function main() {
   const [,, outDir, xlsxPath] = process.argv;
   if (!outDir || !xlsxPath) {
@@ -664,8 +781,10 @@ async function main() {
 
   // 4. Load target coordinates ────────────────────────────────────────────────
   const targetsRaw = JSON.parse(readFileSync(path.join(ROOT, 'data', 'targets.json'), 'utf8'));
+  // Accepts a bare array (old format) or { targets: [...] }.
   const targetsList = Array.isArray(targetsRaw) ? targetsRaw : (targetsRaw.targets || []);
   const targetCoords = {};  // targetId → { lat, lon }
+  // targets.json `location` is [lat, lon].
   for (const t of targetsList) {
     if (t.id && Array.isArray(t.location) && t.location.length === 2) {
       targetCoords[t.id] = { lat: t.location[0], lon: t.location[1] };
@@ -673,6 +792,7 @@ async function main() {
   }
 
   // 5. Build combination list ─────────────────────────────────────────────────
+  // Row label format: "<laydown file stem> / <attack name>". Other rows are skipped.
   const combinations = [];
   for (let ri = 1; ri < rows.length; ri++) {
     const label = String(rows[ri][0] || '').trim();
@@ -693,6 +813,7 @@ async function main() {
     const comboKey  = `${laydownStem}__${attackStem}`;
     const comboSims = simData[comboKey] || [];
     const simByTarget = {};
+    // One sim result per attack. When a target is attacked twice, the later attack wins.
     for (const s of comboSims) simByTarget[s.targetId] = s;
 
     const narrativeItems = [];
@@ -707,7 +828,8 @@ async function main() {
       const text = entry.narratives?.[level];
       if (!text) continue;
 
-      // Parse attack composition + penetrators from cell value
+      // Parse attack composition + penetrators from cell value:
+      // "<composition> → <penetrators>"; with no arrow, all text is the composition.
       const cellValue = String(rows[ri][colIdx] || '');
       let attackComposition = '', penetrators = '';
       if (cellValue.includes('→')) {
@@ -758,6 +880,8 @@ async function main() {
   let   curStem       = null;
   let   curGroup      = null;
 
+  // Rows must be sorted by laydown: a new bookmark group starts each time the
+  // laydown changes from the previous row.
   for (const combo of combinations) {
     if (combo.laydownStem !== curStem) {
       curStem  = combo.laydownStem;
@@ -788,6 +912,7 @@ async function main() {
       combined.addPage(p);
 
     // ── New narrative page ───────────────────────────────────────────────
+    // With no items, no page is added and this index points at the next page.
     const narrativePageIdx = combined.getPageCount();
     if (combo.narrativeItems.length > 0) {
       await page.setContent(
@@ -801,6 +926,7 @@ async function main() {
     }
 
     // ── Duplex padding ───────────────────────────────────────────────────
+    // Keep an even page count so each title page prints on a front side.
     if (combined.getPageCount() % 2 !== 0) {
       const last           = combined.getPage(combined.getPageCount() - 1);
       const { width, height } = last.getSize();

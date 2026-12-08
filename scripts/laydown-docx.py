@@ -1,4 +1,14 @@
 #!/usr/bin/env python3
+# Runs in: Python 3 script (standard library only; uses `%-d` in strftime,
+# which works on macOS and Linux but not on Windows).
+# Status: LIVE tool. Run it by hand to turn a laydown file (data/defaults.json,
+# a Blue Builder export, or an "Export Laydown" file from the tool) into a
+# .docx. scripts/e2e-check.js (section "patrols") also runs it to check that
+# patrol numbering matches the tool. No npm script runs it.
+# Inputs: the laydown file; data/targets.json; data/defenses.json.
+# Output: one .docx file; a one-line summary on stdout; warnings on stderr.
+# Exit codes: 0 = written, 1 = laydown or catalog cannot be read.
+# The module docstring below gives the document layout and the usage.
 """
 laydown-docx.py — Render a laydown JSON file as a Word document.
 
@@ -51,35 +61,46 @@ import sys
 import zipfile
 from xml.sax.saxutils import escape
 
+# Repository root: the parent of scripts/. Default catalog paths are relative to it.
 ROOT          = pathlib.Path(__file__).resolve().parent.parent
 TARGETS_PATH  = ROOT / 'data' / 'targets.json'
 DEFENSES_PATH = ROOT / 'data' / 'defenses.json'
 
 OTHER_COUNTRY    = 'Other'      # heading for target ids missing from targets.json
 MARITIME_HEADING = 'Maritime'   # heading for the water place points, always last
-WATER_SUFFIX     = '_place_point'
+WATER_SUFFIX     = '_place_point'  # target ids with this suffix are sea locations
 
 FONT      = 'Times New Roman'
 TITLE_PT  = 14
-BODY_PT   = 12
+BODY_PT   = 12   # font sizes in points (WordprocessingML stores half-points)
 
 
 # ── Display-name lookups ──────────────────────────────────────────────────────
 
+# Reads the target catalog.
+# Args: path — targets.json; accepts { "targets": [...] } or a bare list.
+# Returns: { target id: (display name, country) }; a missing country is "Other".
 def load_targets(path: pathlib.Path) -> dict:
     """{ target id: (display name, country) } from targets.json."""
     data = json.loads(path.read_text(encoding='utf-8'))
+    # Fallback for a dict without "targets": the dict itself (not a supported shape).
     items = data.get('targets', data) if isinstance(data, dict) else data
     return {t['id']: (t.get('name', t['id']), t.get('country') or OTHER_COUNTRY)
             for t in items if 'id' in t}
 
 
+# Reads the system display names.
+# Args: path — defenses.json; accepts { "systems": [...] } or a bare list.
+# Returns: { system id: display name }; a missing name is the id.
 def load_system_names(path: pathlib.Path) -> dict:
     data = json.loads(path.read_text(encoding='utf-8'))
     items = data.get('systems', data) if isinstance(data, dict) else data
     return {s['id']: s.get('name', s['id']) for s in items if 'id' in s}
 
 
+# Finds the patrol systems (they get numbers when a type has two or more patrols).
+# Args: path — defenses.json.
+# Returns: set of system ids with `shared: true`.
 def load_patrol_systems(path: pathlib.Path) -> set:
     """Ids of the patrol systems (defenses.json `shared: true`)."""
     data = json.loads(path.read_text(encoding='utf-8'))
@@ -87,18 +108,27 @@ def load_patrol_systems(path: pathlib.Path) -> set:
     return {s['id'] for s in items if 'id' in s and s.get('shared')}
 
 
+# Numbers the patrols the same way as the tool (see the docstring).
+# Args: defaults — laydown { target id: [entries] };
+#       target_order — target ids in targets.json order;
+#       patrol_systems — ids from load_patrol_systems().
+# Returns: { (target id, entry index): patrol number (1-based) }.
 def patrol_numbers(defaults: dict, target_order: list, patrol_systems: set) -> dict:
     """Number patrols as the tool does: for each patrol type with two or more
     patrols (distinct entry ids), #1, #2, ... in target-list order, then list
     order. Returns {(target_id, index): n}; a type with one patrol is absent.
     An entry id listed at several targets (an older shared patrol) is one
     patrol and gets one number everywhere."""
+    # Catalog order first; target ids not in the catalog follow, in file order.
     order = [t for t in target_order if t in defaults] + [t for t in defaults if t not in target_order]
+    # keys_by_system: system id → distinct patrol keys in first-seen order.
+    # where: every patrol entry as ((target, index), system, key).
     keys_by_system, where = {}, []
     for t in order:
         for i, e in enumerate(defaults.get(t) or []):
             if not isinstance(e, dict) or e.get('system') not in patrol_systems:
                 continue
+            # The entry id identifies the patrol; an entry without an id is its own patrol.
             key = e.get('id') or (t, i)
             keys = keys_by_system.setdefault(e['system'], [])
             if key not in keys:
@@ -112,11 +142,18 @@ def patrol_numbers(defaults: dict, target_order: list, patrol_systems: set) -> d
     return out
 
 
+# Makes a display name from an id when the catalog has none.
+# Args: raw_id — a target or system id (snake_case).
+# Returns: the words of the id, each capitalized.
 def fallback_name(raw_id: str) -> str:
     """'gulf_of_oman_place_point' → 'Gulf Of Oman Place Point' (last resort)."""
     return ' '.join(w.capitalize() for w in raw_id.split('_'))
 
 
+# Reads the chips (full loads, including the initial load) of one entry.
+# Args: entry — a laydown entry.
+# Returns: `chips`, else legacy `reloads`; 1 when missing or not a number;
+#          never below 0; an int when whole, else a float.
 def chips_of(entry: dict) -> int:
     raw = entry.get('chips', entry.get('reloads'))
     if raw is None or raw == '':
@@ -129,13 +166,20 @@ def chips_of(entry: dict) -> int:
     return int(n) if n.is_integer() else n
 
 
+# Formats a number for the document: "3" for 3 or 3.0, "2.5" for 2.5.
+# Args: n — an int, a float, or a numeric string.
+# Returns: the text. Raises ValueError for a non-numeric value.
 def fmt_num(n) -> str:
     return str(int(n)) if float(n).is_integer() else str(n)
 
 
 # ── WordprocessingML ──────────────────────────────────────────────────────────
 
+# Builds the run properties (<w:rPr>) for one text run: font, size, bold, underline.
+# Args: size_pt — font size in points; bold; underline (single line).
+# Returns: the <w:rPr> XML text.
 def run_props(size_pt: int, bold: bool, underline: bool = False) -> str:
+    # WordprocessingML sizes (w:sz) are in half-points.
     half_points = size_pt * 2
     return (
         '<w:rPr>'
@@ -147,6 +191,11 @@ def run_props(size_pt: int, bold: bool, underline: bool = False) -> str:
     )
 
 
+# Builds one paragraph (<w:p>) with a single text run.
+# Args: text — plain text (XML-escaped here); size_pt — font size in points;
+#       bold; center (else left); space_after_twips — space after the
+#       paragraph (1 pt = 20 twips); underline.
+# Returns: the <w:p> XML text.
 def paragraph(text: str, size_pt: int, bold: bool = False, center: bool = False,
               space_after_twips: int = 0, underline: bool = False) -> str:
     jc = '<w:jc w:val="center"/>' if center else ''
@@ -155,16 +204,23 @@ def paragraph(text: str, size_pt: int, bold: bool = False, center: bool = False,
         '<w:p>'
         f'<w:pPr>{spacing}{jc}</w:pPr>'
         f'<w:r>{run_props(size_pt, bold, underline)}'
+        # xml:space="preserve" keeps leading and trailing spaces in the text.
         f'<w:t xml:space="preserve">{escape(text)}</w:t>'
         '</w:r>'
         '</w:p>'
     )
 
 
+# Builds an empty paragraph (a blank line) with no space after it.
+# Returns: the <w:p> XML text.
 def empty_paragraph() -> str:
     return '<w:p><w:pPr><w:spacing w:after="0"/></w:pPr></w:p>'
 
 
+# Builds word/document.xml: title, "Generated at" line, then the groups.
+# Args: title — heading text (already upper case); generated_line — second
+#       line; groups — see the docstring.
+# Returns: the complete document.xml text.
 def build_document_xml(title: str, generated_line: str, groups: list) -> str:
     """groups: list of (country, [(location_name, [system_line, ...]), ...]).
 
@@ -188,6 +244,8 @@ def build_document_xml(title: str, generated_line: str, groups: list) -> str:
             body.append(paragraph(loc, BODY_PT, bold=True))
             for line in lines:
                 body.append(paragraph(line, BODY_PT))
+    # Section properties: US Letter (12240 × 15840 twips = 8.5 × 11 in) with
+    # 1-inch (1440-twip) margins. sectPr must be the last child of <w:body>.
     body.append(
         '<w:sectPr>'
         '<w:pgSz w:w="12240" w:h="15840"/>'
@@ -203,6 +261,10 @@ def build_document_xml(title: str, generated_line: str, groups: list) -> str:
     )
 
 
+# ── Fixed package parts ───────────────────────────────────────────────────────
+# A .docx is a zip file. These parts are the same for every document:
+# [Content_Types].xml (MIME type of each part), the package and document
+# relationship files, and the app properties.
 CONTENT_TYPES_XML = (
     '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
     '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
@@ -260,6 +322,10 @@ STYLES_XML = (
 )
 
 
+# Builds docProps/core.xml (document title, creator and dates).
+# Args: title — the document title (XML-escaped here); now_utc — creation
+#       time in UTC.
+# Returns: the core.xml text.
 def core_xml(title: str, now_utc: _dt.datetime) -> str:
     stamp = now_utc.strftime('%Y-%m-%dT%H:%M:%SZ')
     return (
@@ -285,6 +351,10 @@ APP_XML = (
 )
 
 
+# Writes the .docx zip file with all seven parts.
+# Args: path — output file (overwritten if it exists); document_xml — from
+#       build_document_xml(); title, now_utc — for core.xml.
+# Returns: None.
 def write_docx(path: pathlib.Path, document_xml: str, title: str, now_utc: _dt.datetime) -> None:
     with zipfile.ZipFile(path, 'w', zipfile.ZIP_DEFLATED) as z:
         z.writestr('[Content_Types].xml', CONTENT_TYPES_XML)
@@ -298,12 +368,21 @@ def write_docx(path: pathlib.Path, document_xml: str, title: str, now_utc: _dt.d
 
 # ── Main ──────────────────────────────────────────────────────────────────────
 
+# Makes a file name from the laydown name.
+# Args: name — the laydown name.
+# Returns: the name with characters that Windows or macOS forbid
+#          (< > : " / \ | ? * and control characters) replaced, no trailing
+#          dot, white space runs as "_"; "laydown" when nothing is left.
 def safe_filename(name: str) -> str:
     cleaned = re.sub(r'[<>:"/\\|?*\x00-\x1f]+', ' ', name).strip().rstrip('.')
     cleaned = re.sub(r'\s+', '_', cleaned)
     return cleaned or 'laydown'
 
 
+# Command-line entry point: reads the laydown and catalogs, groups the
+# locations by country, and writes the .docx.
+# Args: argv — argument list (default: sys.argv[1:]).
+# Returns: exit code, 0 = written, 1 = input error.
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description='Render a laydown JSON file as a .docx.')
     ap.add_argument('laydown', type=pathlib.Path, help='laydown JSON file (defaults.json shape)')
@@ -333,13 +412,17 @@ def main(argv=None) -> int:
         print(f'[laydown-docx] Cannot read catalog: {err}', file=sys.stderr)
         return 1
 
+    # Title: the file's "name" field; else the file name with "_" as spaces.
     name = (data.get('name') or '').strip() if isinstance(data.get('name'), str) else ''
     if not name:
         name = args.laydown.stem.replace('_', ' ')
 
     now = _dt.datetime.now()
+    # Local time, for example "14:05, November 3, 2026". %-d (day without a
+    # leading zero) is not supported on Windows.
     generated_line = f'Generated at: {now.strftime("%H:%M, %B %-d, %Y")}'
 
+    # list(targets) = target ids in targets.json order (dicts keep insertion order).
     patrol_no = patrol_numbers(defaults, list(targets), patrol_systems)
     unknown_targets, unknown_systems = [], []
     by_country = {}   # country → [(location, lines)], insertion order = first occurrence
@@ -351,6 +434,7 @@ def main(argv=None) -> int:
         else:
             unknown_targets.append(target_id)
             loc, country = fallback_name(target_id), OTHER_COUNTRY
+        # Sea locations go to "Maritime", whatever their catalog country.
         if target_id.endswith(WATER_SUFFIX):
             country = MARITIME_HEADING
         lines = []
@@ -362,6 +446,7 @@ def main(argv=None) -> int:
             if sys_name is None:
                 unknown_systems.append(sys_id)
                 sys_name = fallback_name(sys_id)
+            # i is the index in the file list, the same index patrol_numbers() used.
             if (target_id, i) in patrol_no:
                 sys_name = f'{sys_name} #{patrol_no[(target_id, i)]}'
             operator = e.get('operator') or ''
@@ -383,6 +468,7 @@ def main(argv=None) -> int:
     out_path = out_dir / f'{safe_filename(name)}_{now.strftime("%Y-%m-%d_%H%M")}.docx'
 
     document_xml = build_document_xml(name.upper(), generated_line, groups)
+    # utcnow() gives a naive UTC time for core.xml (deprecated from Python 3.12; still works).
     write_docx(out_path, document_xml, name, _dt.datetime.utcnow())
 
     for t in sorted(set(unknown_targets)):

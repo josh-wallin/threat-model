@@ -1,15 +1,27 @@
 <!DOCTYPE html>
 <html lang="en">
 <head>
+  <!--
+    index.html — the main page of the Strike Assessment Tool.
+    The user selects a target, edits its defense entries, builds an attack
+    manifest, runs the attack against the laydown, and reads the result rows.
+    The page has no build step. The scripts at the end of <body> fill the
+    empty containers (by id) and attach the event handlers. js/app.js drives
+    the page and saves the session in localStorage.
+    Builder pages for laydowns, attacks, Pk tables and doctrine are in blue/,
+    red/, pk/ and doctrine/; the header links open them in a new tab.
+  -->
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>Strike Assessment Tool — Layered Air Defense Adjudicator</title>
   <link rel="stylesheet" href="css/style.css">
   <link rel="stylesheet" href="css/leaflet.css" />
+  <!-- Seeded Math.random replacement: must load before every other script -->
   <script src="js/prng.js"></script>
 </head>
 <body>
 
+  <!-- ── Page header: title, active configuration badges, toolbar ──────── -->
   <header>
     <div class="header-content">
       <div class="header-title">
@@ -35,6 +47,8 @@
           </div>
         </div>
       </div>
+      <!-- Toolbar. Builder links open the builder pages; Import buttons open the
+           hidden file inputs at the end of <body>. -->
       <div class="header-controls">
         <!-- Columns: top row = builders and exports, bottom row = the matching import (then History, Reset). -->
         <div class="hc-col">
@@ -65,11 +79,13 @@
     </div>
   </header>
 
+  <!-- ── Main area: two panels side by side ───────────────────────────── -->
   <main class="main-grid">
 
     <!-- ── Left Panel: Target Selection & Defenses ───────────────────── -->
     <section class="panel" id="panel-target">
 
+      <!-- Panel title. Reload loads reserve chips into the magazines of all targets. -->
       <div class="panel-header">
         <h2>Target &amp; Defenses</h2>
         <button id="btn-reload-all" class="btn btn-success btn-sm">↻ Reload</button>
@@ -98,6 +114,8 @@
         </div>
       </div>
 
+      <!-- Reset All Loadouts fills every magazine at this target;
+           Reset to Default restores this target's default laydown. -->
       <!-- Defense layers header -->
       <div class="section-header section-header--stacked">
         <div class="section-header-title">
@@ -156,6 +174,7 @@
     <!-- ── Right Panel: Attack Builder & Simulation ───────────────────── -->
     <section class="panel" id="panel-attack">
 
+      <!-- Panel title -->
       <div class="panel-header">
         <h2>Attack Configuration &amp; Simulation</h2>
       </div>
@@ -247,6 +266,7 @@
 
   </main>
 
+  <!-- Footer notice about saved data -->
   <div class="storage-notice">
     ⚠ Changes persist in browser <code>localStorage</code>.
     <strong>Reset to Default</strong> clears local storage and reverts to the committed dataset.
@@ -284,6 +304,8 @@
   <input type="file" id="import-pk-input"       accept=".json" style="display:none">
   <input type="file" id="import-doctrine-input" accept=".json" style="display:none">
 
+  <!-- engagement-models.js defines ENGAGEMENT_MODELS for engine.js.
+       app.js is last because it uses the functions of all the others. -->
   <!-- Scripts — load in dependency order -->
   <script src="js/engagement-models.js"></script>
   <script src="js/engine.js"></script>

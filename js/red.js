@@ -8,32 +8,69 @@
  *
  * State is held in memory and mirrored to localStorage under its own key so
  * an accidental reload doesn't lose work. Nothing here touches app.js state.
+ *
+ * Runs in the browser on red/index.html, after engine.js, catalog.js, ui.js
+ * and builder-common.js. Start: initRed() on DOMContentLoaded.
+ *   Reads:   data/targets.json, defenses.json, attacks.json, presets.json
+ *            (through loadCatalogs()); an attacks JSON file (Import).
+ *   Writes:  an attacks JSON file (Export) —
+ *            { version: '1.0', name, attacks: [{ targetId,
+ *              platforms: [{ platformId, type, quantity }] }] }.
+ *   Storage: localStorage 'threatmodel_red_builder_v1' = { name, attacks }.
+ *   DOM:     #attack-grid (five attack columns), #attacks-name, the header
+ *            buttons, the hidden #import-attacks-input, and the ui.js modal
+ *            and toast.
+ *   Globals: attacks, attacksName; test hooks window._redState,
+ *            _redBuildExport, _redApplyData, _redReady.
  */
 
 const RED_STORAGE_KEY   = 'threatmodel_red_builder_v1';
 const RED_DEFAULT_PREFIX = 'red_attacks';  // blank name → red_attacks_YYYY-MM-DD_HHMM
-const ATTACK_SLOTS    = 5;
+const ATTACK_SLOTS    = 5;                 // number of attack columns on the page
 
-// Same ordering the main tool uses for its manifest rows
+// Same ordering the main tool uses for its manifest rows. A threat type that
+// is not listed (for example hypersonic) sorts last.
 const RED_THREAT_ORDER = { mrbm: 0, srbm: 1, cruise_missile: 2, drone: 3, drone_jet: 4, fpv: 5 };
 
 let attacks     = [];   // [{ targetId: string|null, manifest: [{ platformId, count }] }] × ATTACK_SLOTS
-let attacksName = '';
+let attacksName = '';   // text of the "Attack set name" field
 
 // ─────────────────────────────────────────────────────────────────────────────
 // State helpers
 // ─────────────────────────────────────────────────────────────────────────────
 
+/**
+ * A new empty attack column: no target, no platforms.
+ *
+ * @returns {{targetId: null, manifest: Array}} the empty attack
+ */
 function emptyAttack() { return { targetId: null, manifest: [] }; }
 
+/**
+ * Set `attacks` to ATTACK_SLOTS new empty attacks.
+ *
+ * Returns nothing. Replaces the global `attacks` array.
+ */
 function resetAttacks() {
   attacks = Array.from({ length: ATTACK_SLOTS }, emptyAttack);
 }
 
+/**
+ * Save the draft (name and the five attacks) to localStorage.
+ *
+ * Returns nothing. Writes RED_STORAGE_KEY.
+ */
 function persistRed() {
   saveBuilderState(RED_STORAGE_KEY, { name: attacksName, attacks });
 }
 
+/**
+ * Load the saved draft from localStorage into `attacks` and `attacksName`.
+ * Unknown targets become empty; unknown platforms and counts below 1 are
+ * dropped; counts are truncated to integers.
+ *
+ * Returns nothing. Always leaves ATTACK_SLOTS columns, empty when no draft.
+ */
 function restoreRed() {
   resetAttacks();
   const s = loadBuilderState(RED_STORAGE_KEY);
@@ -45,6 +82,7 @@ function restoreRed() {
       if (!a) continue;
       attacks[i] = {
         targetId: (a.targetId && getBuilderTarget(a.targetId)) ? a.targetId : null,
+        // `count | 0` truncates to an integer (NaN → 0, then filtered out).
         manifest: Array.isArray(a.manifest)
           ? a.manifest.filter(m => m && PLATFORM_CATALOG[m.platformId] && (m.count | 0) > 0)
                       .map(m => ({ platformId: m.platformId, count: m.count | 0 }))
@@ -54,22 +92,53 @@ function restoreRed() {
   }
 }
 
+/**
+ * Whether an attack column can be exported: it has a target and at least
+ * one platform.
+ *
+ * @param {{targetId: string|null, manifest: Array}} a  an attack column
+ * @returns {boolean} true when complete
+ */
 function isComplete(a) { return !!a.targetId && a.manifest.length > 0; }
 
+/**
+ * The complete attack columns, in column order.
+ *
+ * @returns {object[]} complete attacks
+ */
 function completeAttacks() { return attacks.filter(isComplete); }
 
+/**
+ * Whether any column has a target or a platform (used to ask before a
+ * replace or clear).
+ *
+ * @returns {boolean} true when the draft is not empty
+ */
 function hasAnyContent() { return attacks.some(a => a.targetId || a.manifest.length > 0); }
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Rendering
 // ─────────────────────────────────────────────────────────────────────────────
 
+/**
+ * Draw all five attack columns.
+ *
+ * Returns nothing. Replaces the contents of #attack-grid.
+ */
 function renderColumns() {
   const grid = document.getElementById('attack-grid');
   grid.innerHTML = '';
   for (let i = 0; i < ATTACK_SLOTS; i++) grid.appendChild(buildColumn(i));
 }
 
+/**
+ * Create one attack column ("Attack N"): Clear button, Target select,
+ * Platform search box, Salvo field and Add button, and the attack manifest.
+ * Wires every control of the column.
+ *
+ * @param {number} index  column index, 0 to ATTACK_SLOTS − 1
+ * @returns {HTMLElement} the new <section id="attack-col-N">
+ */
 function buildColumn(index) {
   const col = document.createElement('section');
   col.className     = 'attack-col';
@@ -116,6 +185,7 @@ function buildColumn(index) {
   fillTargetSelect(targetSel);
   targetSel.value = attacks[index].targetId || '';
 
+  // Target select: store the target ('' → null) and save the draft.
   targetSel.addEventListener('change', () => {
     attacks[index].targetId = targetSel.value || null;
     persistRed();
@@ -137,6 +207,8 @@ function buildColumn(index) {
   });
 
   // Enter in Salvo adds the platform, then the row clears for the next one.
+  // addFromRow(): the "Add" button and Enter in Salvo. Shows an error toast
+  // when no platform is chosen or the salvo is empty or 0.
   const addFromRow = () => {
     const platformId = platformTA.value();
     const qty        = parseInt(qtyInput.value, 10) || 0;
@@ -156,12 +228,28 @@ function buildColumn(index) {
   return col;
 }
 
+/**
+ * Mark a column as complete (class `has-attack`) or not.
+ *
+ * @param {number} index  column index
+ * @param {HTMLElement} [col]  the column element (default: looked up by id;
+ *   pass it while the column is not yet in the document)
+ * Returns nothing.
+ */
 function updateColumnState(index, col = document.getElementById(`attack-col-${index}`)) {
   if (!col) return;
   col.classList.toggle('has-attack', isComplete(attacks[index]));
 }
 
-/** Same row markup as app.js renderAttackManifest(), scoped to one column. */
+/**
+ * Same row markup as app.js renderAttackManifest(), scoped to one column.
+ * Rows are sorted by threat type (RED_THREAT_ORDER); each has a ✕ button
+ * that removes the platform. A Total row and the count badge show the sum.
+ *
+ * @param {number} index  column index
+ * @param {HTMLElement} [col]  the column element (default: looked up by id)
+ * Returns nothing. Redraws the column's manifest and updates its state.
+ */
 function renderManifest(index, col = document.getElementById(`attack-col-${index}`)) {
   if (!col) return;
   const container = col.querySelector('.rc-manifest');
@@ -177,6 +265,8 @@ function renderManifest(index, col = document.getElementById(`attack-col-${index
     return;
   }
 
+  // Sort a copy: the stored order is the order the user added platforms.
+  // Array sort is stable, so platforms of one type keep that order.
   const sorted = [...manifest].sort((a, b) => {
     const ta = PLATFORM_CATALOG[a.platformId]?.type ?? '';
     const tb = PLATFORM_CATALOG[b.platformId]?.type ?? '';
@@ -215,6 +305,15 @@ function renderManifest(index, col = document.getElementById(`attack-col-${index
 // Manifest CRUD — mirrors addPlatformToManifest() / removePlatformFromManifest()
 // ─────────────────────────────────────────────────────────────────────────────
 
+/**
+ * Add platforms to an attack. A platform already in the manifest gets the
+ * count added to its row.
+ *
+ * @param {number} index       column index
+ * @param {string} platformId  platform id
+ * @param {number} count       number of platforms (ignored when < 1)
+ * Returns nothing. Saves the draft and redraws the manifest.
+ */
 function addPlatform(index, platformId, count) {
   if (!platformId || count < 1 || !PLATFORM_CATALOG[platformId]) return;
   const manifest = attacks[index].manifest;
@@ -225,12 +324,27 @@ function addPlatform(index, platformId, count) {
   renderManifest(index);
 }
 
+/**
+ * Remove a platform row from an attack (the row's ✕ button).
+ *
+ * @param {number} index       column index
+ * @param {string} platformId  platform id
+ * Returns nothing. Saves the draft and redraws the manifest.
+ */
 function removePlatform(index, platformId) {
   attacks[index].manifest = attacks[index].manifest.filter(e => e.platformId !== platformId);
   persistRed();
   renderManifest(index);
 }
 
+/**
+ * A column's "Clear" button: after a confirm, remove the column's target and
+ * platforms. Does nothing for an empty column.
+ *
+ * @param {number} index  column index
+ * @returns {Promise<void>}
+ * Returns nothing. Saves the draft and rebuilds the column.
+ */
 async function clearColumn(index) {
   const a = attacks[index];
   if (!a.targetId && a.manifest.length === 0) return;
@@ -249,6 +363,12 @@ async function clearColumn(index) {
   col.replaceWith(buildColumn(index));
 }
 
+/**
+ * Header "Clear All" button: after a confirm, empty all five columns.
+ *
+ * @returns {Promise<void>}
+ * Returns nothing. Saves the draft (the name stays) and redraws the columns.
+ */
 async function clearAllAttacks() {
   if (!hasAnyContent()) { showToast('Nothing to clear.'); return; }
   const ok = await showModal({
@@ -274,6 +394,13 @@ async function clearAllAttacks() {
  * Convert an attacks-file object ({ attacks: [{ targetId, platforms }] })
  * into the five columns. Uses the same validation as importAttackQueue().
  * Returns warnings. Does NOT touch attacksName.
+ * Valid attacks fill the columns in file order; skipped attacks leave no gap.
+ * Repeated platforms in one attack are summed. Only the first ATTACK_SLOTS
+ * valid attacks load. The caller saves and redraws.
+ *
+ * @param {object} data  the parsed attacks file
+ * @returns {string[]} warnings for skipped attacks and platforms
+ * @throws {Error} when `data.attacks` is missing or not an array
  */
 function applyAttacksData(data) {
   if (!data || !Array.isArray(data.attacks)) {
@@ -312,6 +439,16 @@ function applyAttacksData(data) {
   return warnings;
 }
 
+/**
+ * "Import Attacks…" file choice: after a confirm (when the draft is not
+ * empty), replace the five columns with the file. A non-empty `name` in the
+ * file becomes the attack set name.
+ *
+ * @param {File} file  the chosen attacks JSON file
+ * @returns {Promise<void>}
+ * Returns nothing. Saves the draft, redraws the columns and shows a toast;
+ * warnings go to the console.
+ */
 async function importAttacksFile(file) {
   if (hasAnyContent()) {
     const ok = await showModal({
@@ -357,6 +494,9 @@ async function importAttacksFile(file) {
  * Build the attacks file object in the shape importAttackQueue() expects.
  * Only complete columns (target + ≥1 platform) are included, in column order.
  * `type` is informational (the importer validates it against the catalog).
+ *
+ * @param {string} name  attack set name written to the file
+ * @returns {{version: string, name: string, attacks: object[]}} the attacks file object
  */
 function buildAttacksExport(name) {
   return {
@@ -373,6 +513,15 @@ function buildAttacksExport(name) {
   };
 }
 
+/**
+ * "⬇ Export Attacks" button: download the complete columns as an attacks
+ * JSON file. A blank name field gives "red_attacks_YYYY-MM-DD_HHMM" as both
+ * the name and the file name; a typed name is slugified for the file name.
+ *
+ * Returns nothing. Starts a download and shows a toast. The toast is an
+ * error toast when no column is complete (no download) or when incomplete
+ * columns were skipped.
+ */
 function exportAttacks() {
   const input = document.getElementById('attacks-name');
   const typed = (input.value || '').trim();
@@ -382,6 +531,7 @@ function exportAttacks() {
     showToast('Each attack needs a target and at least one platform before exporting.', true);
     return;
   }
+  // Columns with some content but no target or no platform: not exported.
   const partial = attacks.filter(a => !isComplete(a) && (a.targetId || a.manifest.length > 0)).length;
 
   const file = buildAttacksExport(name);
@@ -399,6 +549,12 @@ function exportAttacks() {
 // Event wiring + bootstrap
 // ─────────────────────────────────────────────────────────────────────────────
 
+/**
+ * Attach the page-level event handlers: the Attack set name field, the
+ * header buttons, the hidden file input, and Escape to close an open modal.
+ *
+ * Returns nothing.
+ */
 function wireRedEvents() {
   const nameInput = document.getElementById('attacks-name');
   nameInput.addEventListener('input', () => {
@@ -415,7 +571,7 @@ function wireRedEvents() {
   document.getElementById('import-attacks-input').addEventListener('change', e => {
     const file = e.target.files[0];
     if (file) importAttacksFile(file);
-    e.target.value = '';
+    e.target.value = '';   // reset, so choosing the same file again fires `change`
   });
 
   document.addEventListener('keydown', e => {
@@ -425,6 +581,15 @@ function wireRedEvents() {
   });
 }
 
+/**
+ * Page start (DOMContentLoaded): load the catalogs, restore the saved draft,
+ * draw the five columns and wire the events. Unlike the Blue page, a first
+ * visit starts with empty columns.
+ *
+ * @returns {Promise<void>}
+ * Returns nothing. Sets the window._red* test hooks last; _redReady = true
+ * tells the tests the page is ready.
+ */
 async function initRed() {
   await loadCatalogs();
   restoreRed();

@@ -8,9 +8,34 @@
  * overrides, Pk-table and doctrine import, persistence, the builders'
  * import/export round trips, and the batch hooks.
  *
+ * Runs as a Node script (ES module, top-level await). The static server
+ * listens on 127.0.0.1 at a free port chosen by the OS. The pages under test
+ * are index.html (the tool), pk/, doctrine/, blue/ and red/ (the builders).
+ * The checks call page globals and the test hooks (window._appReady,
+ * _setSeed, _importLaydownDirect, _importAttackQueueDirect,
+ * _simulateQueueDirect, _buildPrintDocument, _pkApplyData, _blueBuildExport,
+ * ...) and also click real controls.
+ *
  * Usage:
  *   npm run e2e
  *   node scripts/e2e-check.js [--only tool|pk|doctrine|blue|red|reload|export|patrols|water|replay|used|caps|doctrine-off|attrition]
+ *
+ * Options:
+ *   --only <section>  run one section. "tool" runs every section on the tool
+ *                     page (tool, report summaries, water, replay, used, caps,
+ *                     doctrine-off, attrition, reload, export, patrols).
+ *                     pk, doctrine, blue and red run one builder page each.
+ *                     Without --only, every section runs.
+ *
+ * Inputs: the repository files served over HTTP; data/defaults.json and
+ *   data/doctrine.json are also read directly for expected values. The
+ *   "patrols" section runs scripts/laydown-docx.py (python3) and `unzip`;
+ *   the "export" section runs scripts/sync-laydown.js --check.
+ *
+ * Outputs: one "PASS"/"FAIL  <label>" line per check, then a total. Exit
+ *   code 0 when every check passes, 1 otherwise. Temporary files go into
+ *   output/e2e_* and are deleted again. Each page clears the localStorage
+ *   keys it sets.
  *
  * Prerequisites: npm install && npx playwright install chromium
  */
@@ -23,15 +48,24 @@ import { fileURLToPath } from 'url';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT      = path.join(__dirname, '..');
+// Value of --only, or null to run every section.
 const ONLY      = (() => { const i = process.argv.indexOf('--only'); return i >= 0 ? process.argv[i + 1] : null; })();
 
 // ── Static server ─────────────────────────────────────────────────────────────
 const MIME = { '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css', '.json': 'application/json', '.png': 'image/png' };
+/**
+ * Starts a static HTTP server for the repository root.
+ * A folder URL ("/blue/") serves its index.html.
+ *
+ * @returns {Promise<{server: http.Server, base: string}>} the running server
+ *   and its base URL "http://127.0.0.1:<port>" (port 0 = any free port)
+ */
 function startServer() {
   return new Promise(resolve => {
     const server = http.createServer((req, res) => {
       let f = path.join(ROOT, decodeURIComponent(req.url.split('?')[0]));
       if (f.endsWith('/')) f += 'index.html';
+      // path.join resolves "..", so a path outside ROOT is refused here.
       if (!f.startsWith(ROOT)) { res.writeHead(403); return res.end(); }
       fs.readFile(f, (err, data) => {
         if (err) { res.writeHead(404); return res.end(); }
@@ -44,22 +78,56 @@ function startServer() {
 }
 
 // ── Tiny assertion harness ────────────────────────────────────────────────────
-const results = [];
+const results = [];   // every check: { ok, label }; read at the end for the total and exit code
+/**
+ * Records one assertion and prints its result. A failed check does not stop
+ * the run.
+ *
+ * @param {*} cond  truthy = pass
+ * @param {string} label  description printed after PASS/FAIL
+ *
+ * Returns nothing. Adds the result to `results` and logs one line.
+ */
 function check(cond, label) {
   results.push({ ok: !!cond, label });
   console.log(`${cond ? 'PASS' : 'FAIL'}  ${label}`);
 }
+/**
+ * Starts collecting a page's uncaught errors and console.error messages.
+ *
+ * @param {import('playwright').Page} page  page to watch
+ * @returns {string[]} live array that fills as errors occur; console
+ *   messages have the prefix "console: "
+ */
 function collectErrors(page) {
   const errs = [];
   page.on('pageerror', e => errs.push(e.message));
   page.on('console', m => { if (m.type() === 'error') errs.push('console: ' + m.text()); });
   return errs;
 }
+// Attack file used by checkTool: 10 Fateh-110 and 50 Shahed-136 at Dubai (same as the engine tests).
 const DUBAI_ATTACK = { version: '1.0', attacks: [{ targetId: 'dubai', platforms: [{ platformId: 'fateh_110', quantity: 10 }, { platformId: 'shahed_136', quantity: 50 }] }] };
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Tool
 // ─────────────────────────────────────────────────────────────────────────────
+/**
+ * Section "tool": basic results, overrides and engagement-config import on index.html.
+ * Sets up the default laydown with attrition off, seed 0, and runs DUBAI_ATTACK
+ * through the queue hooks. Verifies the default Pk/doctrine badges, THAAD
+ * capability from the doctrine, the 60 in / 0 out totals, the first drone
+ * engagement against the engine tests, per-platform result blocks with ⚙
+ * buttons, platforms in the print document and batch results, and the
+ * engagement config in the snapshot. Then applies a kill override, a
+ * disengage override and Clear All, and imports an edited Pk table and
+ * doctrine (Patriot removed from the drone pass) to check badges, the
+ * config notice, persistence over a reload and the reset after
+ * localStorage is cleared. Ends with no page errors (map tile 403s ignored).
+ *
+ * @param {import('playwright').Browser} browser  shared browser
+ * @param {string} base  server base URL
+ * @returns {Promise<void>} Returns nothing. Records checks; opens and closes one page.
+ */
 async function checkTool(browser, base) {
   console.log('\n── tool ──');
   const page = await browser.newPage();
@@ -97,6 +165,8 @@ async function checkTool(browser, base) {
   check(r1.cfg && r1.cfg.pkHash && r1.cfg.doctrineHash, 'tool: snapshot records the engagement config');
 
   const r2 = await page.evaluate(() => {
+    // applyLayerOverride(threatType, platformId, defId, survived, disengaged[, killed]):
+    // 45 of 50 drones survive the Dubai Patriot, so it kills 5.
     applyLayerOverride('drone', 'shahed_136', 'dubai_d1', 45, false);
     const pat = _computeDisplayResults().byThreatType.flatMap(t => t.platforms.flatMap(p => p.engagements)).find(e => e.defId === 'dubai_d1');
     const a1 = { notice: !document.getElementById('override-notice').classList.contains('hidden'), badge: !!document.querySelector('.eng-overridden'), mag: { ...globalMagState },
@@ -119,6 +189,7 @@ async function checkTool(browser, base) {
     const b = window._importDoctrineDirect(doc);
     rerenderWithOverrides();
     const noticeOld = !document.getElementById('config-notice').classList.contains('hidden');
+    // Full magazines and a new manifest; _manifestUnchanged = false marks the manifest as new, so no repeat prompt.
     globalMagState = {}; attackManifest = [{ platformId: 'shahed_136', count: 50 }]; _manifestUnchanged = false; await simulate();
     const snap = simHistory[simHistory.length - 1];
     return {
@@ -150,6 +221,23 @@ async function checkTool(browser, base) {
 // ─────────────────────────────────────────────────────────────────────────────
 // Independent patrols — each its own magazine, cap and number; old shared ids still pooled
 // ─────────────────────────────────────────────────────────────────────────────
+/**
+ * Section "patrols": independent CAP patrols, each with its own id, magazine and number.
+ * Sets up three F-15E patrols (one at Tel Aviv, two at Al Dhafra) on a cleared
+ * tool page and a 300-drone attack on Al Dhafra. Verifies unique ids and
+ * labels #1–#3 in target order, separate magazines in the engagement, the
+ * numbers in the cards, results panel and report, Reset All Loadouts and
+ * removal (renumbering). Verifies that an older laydown with one shared
+ * patrol id at two locations still pools and keeps its id. On the Blue
+ * Builder it checks repeated patrols, numbering across cards and unique
+ * export ids; then the tool imports that file with the same numbers, and
+ * scripts/laydown-docx.py numbers them the same way in the .docx.
+ *
+ * @param {import('playwright').Browser} browser  shared browser
+ * @param {string} base  server base URL
+ * @returns {Promise<void>} Returns nothing. Records checks; writes and deletes
+ *   a temporary folder output/e2e_patrols_<time>.
+ */
 async function checkIndependentPatrols(browser, base) {
   console.log('\n── independent patrols ──');
   const page = await browser.newPage({ viewport: { width: 1400, height: 900 } });
@@ -160,6 +248,7 @@ async function checkIndependentPatrols(browser, base) {
   // 1. Add three F-15E patrols: one at Tel Aviv, two at Al Dhafra
   const add = await page.evaluate(async () => {
     addDefense('tel_aviv', 'f15e_patrol', 1, '');
+    // Short waits between adds: addDefense makes ids from Date.now(), so two adds at one location in one millisecond would collide.
     await new Promise(r => setTimeout(r, 2));
     addDefense('al_dhafra_ab', 'f15e_patrol', 1, '');
     await new Promise(r => setTimeout(r, 2));
@@ -255,6 +344,8 @@ async function checkIndependentPatrols(browser, base) {
   const back = await page.evaluate(d => { const r = window._importLaydownDirect({ version: '1.0', name: 'T', defaults: d });
     return { w: r.warnings, labels: appTargetCatalog.flatMap(t => (t.defenses || []).filter(x => x.system === 'f15e_patrol').map(x => `${t.id}: ${defLabel(x.id, 'F-15E')}`)) }; }, b.file);
   check(back.w.length === 0 && JSON.stringify(back.labels) === JSON.stringify(['tel_aviv: F-15E #1', 'doha: F-15E #2', 'doha: F-15E #3']), 'patrols: the tool imports the builder file with the same numbering ' + JSON.stringify(back));
+  // Make the laydown .docx from the builder file with the Python script, then read
+  // the F-15E text runs (<w:t> elements) out of word/document.xml.
   const tmp = path.join(ROOT, 'output', `e2e_patrols_${Date.now()}`); fs.mkdirSync(tmp, { recursive: true });
   fs.writeFileSync(path.join(tmp, 'p.json'), JSON.stringify({ version: '1.0', name: 'Patrol Test', defaults: b.file }));
   const { spawnSync } = await import('child_process');
@@ -274,6 +365,23 @@ async function checkIndependentPatrols(browser, base) {
 // ─────────────────────────────────────────────────────────────────────────────
 // Export Laydown — current state as chips, re-imported with Import Laydown
 // ─────────────────────────────────────────────────────────────────────────────
+/**
+ * Section "export": Export Laydown writes the current state as chips; Import Laydown reads it back.
+ * Sets up a cleared tool page. Verifies the stated example (Patriot 0/36 +
+ * 2 reserve chips → 2 chips → 36/36 + 1 reserve chip). Then runs three
+ * attacks, a Reload, a switched-off system and a fractional THAAD magazine,
+ * and checks that export + import keeps every system's total ammunition,
+ * placement, quantity, operator, notes and on/off switch, and names the
+ * file for its state. The exported file must pass
+ * scripts/sync-laydown.js --check and the Blue Builder import/export. A
+ * part-system battery count is rounded with a warning. The header button
+ * downloads a correctly named file. Ends with no page errors.
+ *
+ * @param {import('playwright').Browser} browser  shared browser
+ * @param {string} base  server base URL
+ * @returns {Promise<void>} Returns nothing. Records checks; writes and deletes
+ *   a temporary output/e2e_export_<time>.json.
+ */
 async function checkLaydownExport(browser, base) {
   console.log('\n── export laydown ──');
   // Counts follow the shipped default laydown, which the Box sync can change.
@@ -299,7 +407,7 @@ async function checkLaydownExport(browser, base) {
   // 2. Round trip after real attacks, a Reload, a switched-off system and a fractional THAAD magazine
   await page.evaluate(() => localStorage.clear()); await page.reload(); await page.waitForFunction(() => window._appReady === true);
   const rt = await page.evaluate(async () => {
-    window.showModal = async () => true;
+    window.showModal = async () => true;   // answer every confirmation modal with OK (the Reload asks first)
     window._setSeed(0);
     window._importAttackQueueDirect({ version: '1.0', attacks: [
       { targetId: 'doha',     platforms: [{ platformId: 'shahed_136', quantity: 60 }, { platformId: 'fateh_110', quantity: 10 }] },
@@ -309,9 +417,12 @@ async function checkLaydownExport(browser, base) {
     await performGlobalReload();
     globalMagState.riyadh_d1 = 40.5;                     // THAAD after 1.5-shot salvos
     toggleOwnDefenseDisabled('jeddah', 'jeddah_d1');     // switched off
+    // Total ammunition per entry: loaded (missing key = full) + reserve chips × chip size,
+    // rounded to 4 decimals. Entries without a chip size (no magazine) are skipped.
     const ammo = () => { const m = {}; for (const t of appTargetCatalog) for (const d of t.defenses || []) { const size = chipSizeFor(d); if (!size) continue;
       const c = DEFENSE_CATALOG[d.system]; const full = c.isShared ? c.magazinePerBattery : c.magazinePerBattery * d.quantity;
       m[`${t.id}/${d.id}`] = Math.round(((d.id in globalMagState ? globalMagState[d.id] : full) + (d.reloads ?? 0) * size) * 1e4) / 1e4; } return m; };
+    // Every entry's placement and settings as one "target|id|system|qty|operator|notes|disabled" string.
     const shape = () => appTargetCatalog.flatMap(t => (t.defenses || []).map(d => [t.id, d.id, d.system, d.quantity, d.operator, d.notes || '', !!d.disabled].join('|')));
     const before = { ammo: ammo(), shape: shape() };
     const { data, warnings } = buildLaydownStateExport();
@@ -337,6 +448,7 @@ async function checkLaydownExport(browser, base) {
   check(v.status === 0 && v.stdout.includes(`Valid: ${nLoc} locations, ${nSys} systems`), 'export: the file passes the laydown validator (' + (v.stdout + v.stderr).trim().split('\n')[0] + ')');
   const blue = await browser.newPage(); await blue.goto(base + '/blue/'); await blue.waitForFunction(() => window._blueReady === true);
   const b = await blue.evaluate(d => { const w = window._blueApplyData(d); const ex2 = window._blueBuildExport(d.name);
+    // Reduce a laydown file to system|quantity|operator|chips|disabled per entry (ids and notes ignored).
     const pick = o => Object.fromEntries(Object.entries(o.defaults).map(([t, l]) => [t, l.map(e => [e.system, e.quantity, e.operator, e.chips, !!e.disabled].join('|'))]));
     localStorage.removeItem('threatmodel_blue_builder_v1');
     return { w: w.length, same: JSON.stringify(pick(ex2)) === JSON.stringify(pick(d)) }; }, rt.data);
@@ -360,22 +472,42 @@ async function checkLaydownExport(browser, base) {
 // ─────────────────────────────────────────────────────────────────────────────
 // Reload and target switching — magazines survive revisits; Reload spends chips
 // ─────────────────────────────────────────────────────────────────────────────
+/**
+ * Section "reload": magazines across target switches, the Reload button and reserve chips.
+ * Each step starts from a cleared tool page with attrition off and drone
+ * attacks on Doha, which the Al Udeid Patriot covers. Verifies that a card
+ * reset and a Reload survive a switch of the target menu, that revisiting
+ * an older attack does not change magazines, and that the PDF chip summary
+ * does not change on a switch. Verifies that a disengage override on an
+ * older attack moves later history only by the difference. Reload checks:
+ * full, half (0.5 chip) and partial refills, the reserve-chip cost, the
+ * card text, the reload snapshot, undo/redo and survival over a page reload.
+ *
+ * @param {import('playwright').Browser} browser  shared browser
+ * @param {string} base  server base URL
+ * @returns {Promise<void>} Returns nothing. Records checks; opens and closes one page.
+ */
 async function checkReloadAndSwitching(browser, base) {
   console.log('\n── reload & switching ──');
   const page = await browser.newPage({ viewport: { width: 1400, height: 900 } });
   const errs = collectErrors(page);
+  // Load the tool with empty localStorage (default laydown) and attrition off.
   const fresh = async () => {
     await page.goto(base + '/index.html'); await page.waitForFunction(() => window._appReady === true, { timeout: 20000 });
     await page.evaluate(() => localStorage.clear()); await page.reload(); await page.waitForFunction(() => window._appReady === true);
     await page.evaluate(() => { appAttrition = null; });   // exact counts below assume no attrition
   };
+  // Run a list of attacks through the queue hooks from seed 0 (this resets magazines and history).
   const queue = attacks => page.evaluate(a => { window._setSeed(0); window._importAttackQueueDirect({ version: '1.0', attacks: a }); window._simulateQueueDirect(); }, attacks);
-  // 'full' when the magazine is at capacity (absent key or an explicit full count)
+  // 'full' when the magazine is at capacity (absent key or an explicit full count).
+  // Kept as source text so mag() can evaluate it in the page with an id.
   const magExpr = `(i => { const v = globalMagState[i]; const d = findDefenseEntryById(i); const c = DEFENSE_CATALOG[d.system];
     const full = c.isShared ? c.magazinePerBattery : c.magazinePerBattery * d.quantity; return (v == null || v >= full) ? 'full' : v; })`;
+  // mag(id): magazine of one entry, or 'full'. res(id): its reserve chips. pick(id): choose a target in the menu.
   const mag   = id => page.evaluate(`${magExpr}(${JSON.stringify(id)})`);
   const res   = id => page.evaluate(i => findDefenseEntryById(i).reloads, id);
   const pick  = id => page.selectOption('#target-select', id);
+  // Click the Reload button and give the page 100 ms to apply it.
   const reloadBtn = async () => { await page.click('#btn-reload-all'); await page.waitForTimeout(100); };
   const A = 'al_udeid_ab_d1';   // Al Udeid Patriot (3 systems, 108), covers Doha
   const D50 = [{ targetId: 'doha', platforms: [{ platformId: 'shahed_136', quantity: 50 }] }];
@@ -401,6 +533,7 @@ async function checkReloadAndSwitching(browser, base) {
   check(t1 === t2 && t2 === t3, `switching: revisiting an older attack leaves magazines alone (${t1}, ${t2}, ${t3})`);
 
   // 4. The report is unchanged by the switch
+  // chipLine(): the text of the Al Udeid block(s) of the report's chip summary.
   const chipLine = () => page.evaluate(() => { const d = document.createElement('div'); d.innerHTML = window._buildPrintDocument();
     return [...d.querySelectorAll('.pr-sum-block')].filter(x => /Al Udeid/.test(x.querySelector('.pr-sum-location').textContent)).map(x => x.textContent.replace(/\s+/g, ' ').trim()).join('|'); });
   const rep1 = await chipLine(); await pick('doha'); const rep2 = await chipLine();
@@ -477,6 +610,21 @@ async function checkReloadAndSwitching(browser, base) {
 // ─────────────────────────────────────────────────────────────────────────────
 // Report summaries — chip changes (Blue) and platform losses (Red)
 // ─────────────────────────────────────────────────────────────────────────────
+/**
+ * Section "tool" (no own --only name): the closing summaries of the PDF report.
+ * Sets up a cleared tool page and three drone/SRBM attacks (Fifth Fleet,
+ * Doha, Riyadh). Verifies the two section titles (Chip Changes — Blue,
+ * Platform Losses — Red), the country → location → system line format and
+ * chip wording, the Red class totals and the platform losses summed over
+ * attacks. Verifies the Blue totals block: line format, group order (U.S.,
+ * Israel, Ally/Partner), and numbers that match an inventory built
+ * independently from the laydown and history, with starting − expended =
+ * remaining. Ends with no page errors.
+ *
+ * @param {import('playwright').Browser} browser  shared browser
+ * @param {string} base  server base URL
+ * @returns {Promise<void>} Returns nothing. Records checks; opens and closes one page.
+ */
 async function checkReportSummaries(browser, base) {
   console.log('\n── report summaries ──');
   const page = await browser.newPage();
@@ -499,6 +647,7 @@ async function checkReportSummaries(browser, base) {
     const groups = sec => [...sec.querySelectorAll('.pr-sum-group')].map(lines);
     // Expected Blue totals, built from the laydown and history independently of the report code
     const group = op => op === 'United States' ? 'United States' : op === 'Israel' ? 'Israel' : 'Ally/Partner';
+    // Interceptors one entry holds in a snapshot: loaded (missing key = full) + reserve chips × chip size.
     const inv = (def, snap) => {
       const full = DEFENSE_CATALOG[def.system].magazinePerBattery * def.quantity;
       return (def.id in snap.magStateAfter ? snap.magStateAfter[def.id] : full) + (snap.reloadsState[def.id] ?? 0) * chipSizeFor(def);
@@ -525,6 +674,7 @@ async function checkReportSummaries(browser, base) {
   check(JSON.stringify(r.redTotals) === JSON.stringify(['Totals by Class', 'SRBMs: -10', 'Drones: -500']), 'summaries: Red totals block comes first');
 
   // Blue totals: "Group: System: -used (remaining/starting)", groups in order, numbers consistent
+  // Groups: 1 = operator group, 2 = system, 3 = expended, 4 = remaining, 5 = starting.
   const tl = r.blueTotals.slice(1).map(l => /^(United States|Israel|Ally\/Partner): (.+): -([\d.]+) \(([\d.]+)\/([\d.]+)\)$/.exec(l));
   check(r.blueTotals[0] === 'Totals by Interceptor and Operator' && tl.length > 0 && tl.every(Boolean),
         'summaries: Blue totals lines read "Group: System: -n (left/start)" ' + JSON.stringify(r.blueTotals));
@@ -543,6 +693,24 @@ async function checkReportSummaries(browser, base) {
 // ─────────────────────────────────────────────────────────────────────────────
 // Overrides re-run the attack and every later history entry
 // ─────────────────────────────────────────────────────────────────────────────
+/**
+ * Section "replay": overrides re-run the attack and every later history entry.
+ * Sets up Tel Nof alone (an F-15I patrol and one David's Sling with a
+ * reserve chip) and Shahed-136 attacks on it. Verifies that a kill override
+ * makes a layer that never fired engage the extra leakers; that later
+ * attacks are re-simulated from the new magazines; that clearing restores
+ * them exactly (same draws); and that a reload in between is redone. For
+ * Incoming overrides it checks the layer, headline and badge, and the
+ * re-simulation of later attacks. For the manifest Layers editor it checks
+ * a count set before simulating, editing in place after simulating, the
+ * "second attack" warning on a repeat simulate, and counts that ride along
+ * in the queue. Last, an unchanged replay of a THAAD attack with shot rolls
+ * gives the recorded result. Ends with no page errors.
+ *
+ * @param {import('playwright').Browser} browser  shared browser
+ * @param {string} base  server base URL
+ * @returns {Promise<void>} Returns nothing. Records checks; opens and closes one page.
+ */
 async function checkOverrideReplay(browser, base) {
   console.log('\n── override replay ──');
   const page = await browser.newPage();
@@ -552,13 +720,18 @@ async function checkOverrideReplay(browser, base) {
   const LAYDOWN = { version: '1.0', defaults: { tel_nof_ab: [
     { id: 'tn_cap', system: 'f15i_patrol',  quantity: 1, notes: '', operator: 'Israel', chips: 1 },
     { id: 'tn_ds',  system: 'davids_sling', quantity: 1, notes: '', operator: 'Israel', chips: 2 } ] } };
+  // Load a cleared tool page with only LAYDOWN, attrition off, seed 0 and an empty history.
   const fresh = async () => {
     await page.goto(base + '/index.html'); await page.waitForFunction(() => window._appReady === true, { timeout: 20000 });
     await page.evaluate(() => localStorage.clear()); await page.reload(); await page.waitForFunction(() => window._appReady === true);
     await page.evaluate(l => { appAttrition = null; window._setSeed(0); window._importLaydownDirect(l); _resetSimulationHistory(); }, LAYDOWN);
   };
+  // Run a list of attacks through the queue hooks (the seed is not reset here).
   const queue = attacks => page.evaluate(a => { window._importAttackQueueDirect({ version: '1.0', attacks: a }); window._simulateQueueDirect(); }, attacks);
+  // One attack of n Shahed-136 on Tel Nof.
   const TN = n => ({ targetId: 'tel_nof_ab', platforms: [{ platformId: 'shahed_136', quantity: n }] });
+  // Page-side helpers, installed with page.evaluate(helpers) after each fresh():
+  // __eng(results, defId) finds a defense's engagement; __show(i) moves the cursor to history entry i.
   const helpers = `
     window.__eng  = (r, id) => r.byThreatType.flatMap(t => t.platforms.flatMap(p => p.engagements)).find(e => e.defId === id) || null;
     window.__show = i => { navigateToSnapshot(i); };`;
@@ -568,7 +741,7 @@ async function checkOverrideReplay(browser, base) {
   const r1 = await page.evaluate(() => {
     const orig = __eng(simHistory[1].results, 'tn_ds');
     selectedTargetId = 'tel_nof_ab'; _loadTargetState('tel_nof_ab');   // view the attack's results
-    applyLayerOverride('drone', 'shahed_136', 'tn_cap', 5, false, 5);   // CAP kills 5 of 10
+    applyLayerOverride('drone', 'shahed_136', 'tn_cap', 5, false, 5);   // CAP kills 5 of 10 (5 survive)
     const d = _computeDisplayResults();
     return { orig, cap: __eng(d, 'tn_cap'), ds: __eng(d, 'tn_ds'), out: d.totalOut, live: globalMagState.tn_ds, snapAfter: simHistory[1].magStateAfter.tn_ds };
   });
@@ -614,6 +787,7 @@ async function checkOverrideReplay(browser, base) {
     const before = { res: simHistory[2].reloadsState.tn_ds, label: simHistory[2].label, a3: dsOf(simHistory[3]), live: findDefenseEntryById('tn_ds').reloads };
     // View attack 1 while the session stays at the end (as the target menu does)
     const s1 = simHistory[1];
+    // Set the "shown results" globals to attack 1 by hand (deep copies), without moving the cursor.
     lastSimResults = JSON.parse(JSON.stringify(s1.results)); lastSimDefenses = JSON.parse(JSON.stringify(s1.allDefenses));
     preSimMagState = JSON.parse(JSON.stringify(s1.preSimMagState)); manualOverrides = {}; lastSimSnapshotId = s1.id; lastSimTarget = getTarget('tel_nof_ab');
     applyLayerOverride('drone', 'shahed_136', 'tn_cap', 20, false, 10);
@@ -732,6 +906,24 @@ async function checkOverrideReplay(browser, base) {
 // ─────────────────────────────────────────────────────────────────────────────
 // Interceptors-used overrides: the ⚙ form, reserve chips, later attacks
 // ─────────────────────────────────────────────────────────────────────────────
+/**
+ * Section "used": the Interceptors used box of the ⚙ override form.
+ * Sets up Tel Nof alone (F-15I patrol, David's Sling with 36 loaded and one
+ * reserve chip of 36, containerized laser) and two attacks, then works
+ * through the real form. Verifies the form fields and hint, and that 30
+ * kills with 50 interceptors draw 14 from the reserve chip. The next attack
+ * starts with 22 in reserve, and asking for more than is available is
+ * refused with a toast. Verifies that with only interceptors set, the kills
+ * follow from the Pk. Emptying the box returns to kills × shots, capped at
+ * the magazine, and the later attack is re-simulated. A Pk-0 laser row can
+ * be credited kills (no interceptors box). The Blue report counts reserve
+ * interceptors as expended. Changing only interceptors keeps the shown
+ * kills. Ends with no page errors.
+ *
+ * @param {import('playwright').Browser} browser  shared browser
+ * @param {string} base  server base URL
+ * @returns {Promise<void>} Returns nothing. Records checks; opens and closes one page.
+ */
 async function checkInterceptorOverrides(browser, base) {
   console.log('\n── interceptors used ──');
   const page = await browser.newPage();
@@ -756,8 +948,10 @@ async function checkInterceptorOverrides(browser, base) {
     window.__res  = () => ({ s1: simHistory[1].reloadsState.tn_ds, s2: simHistory[2].reloadsState.tn_ds, live: findDefenseEntryById('tn_ds').reloads, cursor: simHistoryCursor });
     navigateToSnapshot(1);
   }, LAYDOWN);
+  // gear(): CSS selector of the ⚙ button of one result row. open(): click it and wait for the form.
   const gear = (def, pid = 'shahed_136') => `.btn-override-eng[data-def="${def}"][data-platform="${pid}"]`;
   const open = async (def, pid) => { await page.click(gear(def, pid)); await page.waitForSelector('.override-edit-form'); };
+  // Fill the open form ({ input class: value }) and click Apply.
   const fillForm = async vals => {
     for (const [cls, v] of Object.entries(vals)) await page.fill(`.override-edit-form .${cls}`, String(v));
     await page.click('.override-edit-form .btn-ov-apply');
@@ -845,6 +1039,23 @@ async function checkInterceptorOverrides(browser, base) {
 // ─────────────────────────────────────────────────────────────────────────────
 // CAP moves: from a chosen attack on, re-simulating it and the later ones
 // ─────────────────────────────────────────────────────────────────────────────
+/**
+ * Section "caps": CAP moves from a chosen attack on.
+ * Sets up an F-15I patrol and David's Sling at Tel Nof, a Patriot at
+ * Riyadh, and attacks Riyadh, Riyadh, Tel Nof. In the results CAP strip it
+ * moves the patrol to Riyadh on attack 1 and checks that attacks 1 and 2
+ * use it, from the right magazine, with "moved from" labels and no new
+ * attack. It returns the patrol home on attack 3, then undoes the move,
+ * which restores every attack exactly. A move within range of home (Amman)
+ * still covers Tel Nof. From the left panel, "move here" for the next
+ * attack is saved in the session and recorded by that attack; the home card
+ * shows where the patrol is. The report names the move. Ends with no page
+ * errors.
+ *
+ * @param {import('playwright').Browser} browser  shared browser
+ * @param {string} base  server base URL
+ * @returns {Promise<void>} Returns nothing. Records checks; opens and closes one page.
+ */
 async function checkCapMoves(browser, base) {
   console.log('\n── CAP moves ──');
   const page = await browser.newPage();
@@ -859,6 +1070,8 @@ async function checkCapMoves(browser, base) {
   const CAP = 'shared_f15i_patrol';
   const RY = n => ({ targetId: 'riyadh', platforms: [{ platformId: 'shahed_136', quantity: n }] });
   const TN = n => ({ targetId: 'tel_nof_ab', platforms: [{ platformId: 'shahed_136', quantity: n }] });
+  // Load a cleared tool page with only LAYDOWN, run the given attacks (if any) and install
+  // page helpers: __cap(snapshot) finds the patrol's shown engagement; __show(i) views entry i.
   const fresh = async attacks => {
     await page.goto(base + '/index.html'); await page.waitForFunction(() => window._appReady === true, { timeout: 20000 });
     await page.evaluate(() => localStorage.clear()); await page.reload(); await page.waitForFunction(() => window._appReady === true);
@@ -867,6 +1080,7 @@ async function checkCapMoves(browser, base) {
       if (a.length) { window._importAttackQueueDirect({ version: '1.0', attacks: a }); window._simulateQueueDirect(); }
       window.__cap = (s, id = 'shared_f15i_patrol') => (_snapshotShownResults(s) || { byThreatType: [] }).byThreatType
         .flatMap(t => t.platforms.flatMap(p => p.engagements)).find(e => e.defId === id) || null;
+      // Step away first when the cursor is already at i, so navigating to i re-renders the results.
       window.__show = i => { if (simHistoryCursor === i) navigateToSnapshot(i === 1 ? 2 : 1); navigateToSnapshot(i); };
     }, [LAYDOWN, attacks]);
   };
@@ -949,6 +1163,21 @@ async function checkCapMoves(browser, base) {
 // ─────────────────────────────────────────────────────────────────────────────
 // Engaging outside the doctrine on a simulated attack
 // ─────────────────────────────────────────────────────────────────────────────
+/**
+ * Section "doctrine-off": engaging a system outside the doctrine on one simulated attack.
+ * Sets up a US ship in the Persian Gulf with SM-2 and SM-6, a doctrine
+ * that does not use SM-6 against drones, and two drone attacks. Verifies
+ * the dimmed (capable, not in doctrine) drone chip on the SM-6 card and
+ * that only SM-6 is offered. Adding it on attack 1 makes SM-6 fire in that
+ * attack (no new attack), in the default doctrine's slot after SM-2, with
+ * "outside doctrine" tags. The next attack starts from the magazine left
+ * and keeps the doctrine. The report names it. The ✕ button removes it and
+ * restores both attacks exactly. Ends with no page errors.
+ *
+ * @param {import('playwright').Browser} browser  shared browser
+ * @param {string} base  server base URL
+ * @returns {Promise<void>} Returns nothing. Records checks; opens and closes one page.
+ */
 async function checkOffDoctrine(browser, base) {
   console.log('\n── outside doctrine ──');
   const page = await browser.newPage();
@@ -971,7 +1200,7 @@ async function checkOffDoctrine(browser, base) {
       { targetId: 'persian_gulf_place_point', platforms: [{ platformId: 'shahed_136', quantity: 50 }] } ] });
     window._simulateQueueDirect();
     window.__engs = s => (_snapshotShownResults(s) || { byThreatType: [] }).byThreatType.flatMap(t => t.platforms.flatMap(p => p.engagements));
-    navigateToSnapshot(2); navigateToSnapshot(1);
+    navigateToSnapshot(2); navigateToSnapshot(1);   // via attack 2, so attack 1's results render
   }, LAYDOWN);
   await page.selectOption('#target-select', 'persian_gulf_place_point');
 
@@ -1009,6 +1238,7 @@ async function checkOffDoctrine(browser, base) {
   // 3. ✕ stops it: both attacks are back to their first results
   await page.click('.btn-off-doctrine-remove');
   const r3 = await page.evaluate(() => ({ res1: JSON.stringify(simHistory[1].results), res2: JSON.stringify(simHistory[2].results), adds: simHistory[1].doctrineAdds ?? null }));
+  // Remove every "reserveAtStart" field from the JSON text before the comparison.
   const strip = s => s.replace(/"reserveAtStart":[\d.]+,?/g, '');
   check(r3.adds === null && strip(r3.res1) === strip(before.res1) && strip(r3.res2) === strip(before.res2), 'doctrine: removing it restores both attacks exactly (same draws)');
   const realErrs = errs.filter(e => !/status of 403/.test(e));   // map tiles refused for 127.0.0.1
@@ -1019,6 +1249,22 @@ async function checkOffDoctrine(browser, base) {
 // ─────────────────────────────────────────────────────────────────────────────
 // Organic attrition before the first defenses
 // ─────────────────────────────────────────────────────────────────────────────
+/**
+ * Section "attrition": organic attrition before the first defenses.
+ * Sets up a cleared tool page (attrition on) and two attacks: Tel Aviv
+ * (Shaheds, Khorramshahrs, Paveh cruise missiles) and Dubai (Shaheds).
+ * Verifies the per-location rates (5/10/15 % by region and water point;
+ * cruise missiles and FPVs follow the drone rate; ballistic missiles 5 %
+ * everywhere) and that every location has a rate. Verifies the rounding of
+ * the arrivals (half rounds up), the rates and lost count kept in the
+ * history entry, and an identical replay. The launched → lost → arrive
+ * table opens the results. The Red report still counts every platform
+ * launched, and the PDF shows arrivals. Ends with no page errors.
+ *
+ * @param {import('playwright').Browser} browser  shared browser
+ * @param {string} base  server base URL
+ * @returns {Promise<void>} Returns nothing. Records checks; opens and closes one page.
+ */
 async function checkAttrition(browser, base) {
   console.log('\n── attrition ──');
   const page = await browser.newPage();
@@ -1044,6 +1290,8 @@ async function checkAttrition(browser, base) {
     const sel = document.getElementById('target-select'); sel.value = 'tel_aviv'; sel.dispatchEvent(new Event('change'));
     const table = [...document.querySelectorAll('.attrition-table tbody tr')].map(tr => [...tr.children].map(td => td.textContent.trim()).join('|'));
     const foot  = [...document.querySelectorAll('.attrition-table tfoot td')].map(td => td.textContent.trim()).join('|');
+    // True when the attrition summary exists and #results-layers comes after #results-summary
+    // (bit mask DOCUMENT_POSITION_FOLLOWING of compareDocumentPosition).
     const summaryFirst = document.querySelector('#results-summary .summary-attrition') !== null
       && document.querySelector('#results-summary').compareDocumentPosition(document.querySelector('#results-layers')) & Node.DOCUMENT_POSITION_FOLLOWING;
     const d = document.createElement('div'); d.innerHTML = window._buildPrintDocument();
@@ -1056,7 +1304,7 @@ async function checkAttrition(browser, base) {
       table, foot, summaryFirst: !!summaryFirst, redLine, printHasArrive: /Arrive/.test(d.innerHTML)
     };
   });
-  const R = r.rates;
+  const R = r.rates;   // targetId → [drone, cruise_missile, fpv, mrbm, srbm] percent
   check(R.dubai[0] === 5 && R.manama[0] === 5 && R.baghdad[0] === 5 && R.riyadh[0] === 10 && R.jeddah[0] === 10 && R.muscat[0] === 10 && R.seeb_ab[0] === 10
         && R.tel_aviv[0] === 15 && R.amman[0] === 15, 'attrition: drones lose 5% at Gulf states and Iraq, 10% in Saudi Arabia and Oman, 15% in Israel and Jordan ' + JSON.stringify(R));
   check(R.persian_gulf_place_point[0] === 5 && R.strait_of_hormuz_place_point[0] === 5 && R.gulf_of_oman_place_point[0] === 5
@@ -1079,6 +1327,21 @@ async function checkAttrition(browser, base) {
 // ─────────────────────────────────────────────────────────────────────────────
 // Water place points: littoral partners' systems enabled by default
 // ─────────────────────────────────────────────────────────────────────────────
+/**
+ * Section "water": the default-on rule for cross-target defenses at water place points.
+ * Sets up a cleared tool page and probes isCrossTargetDefenseDisabled with
+ * test operators. Verifies that each water point enables its own list of
+ * littoral partners plus the U.S. (for example Hormuz: Oman, UAE, U.S.,
+ * not Israel), while land targets keep the old rule (own country and U.S.
+ * only). The Saudi THAAD at Jeddah covers the Red Sea by default and Arrow
+ * stays off. The per-system toggle still overrides the default. The list
+ * comes from targets.json, not from the stored target object. Ends with no
+ * page errors.
+ *
+ * @param {import('playwright').Browser} browser  shared browser
+ * @param {string} base  server base URL
+ * @returns {Promise<void>} Returns nothing. Records checks; opens and closes one page.
+ */
 async function checkWaterCoverage(browser, base) {
   console.log('\n── water coverage ──');
   const page = await browser.newPage();
@@ -1088,6 +1351,7 @@ async function checkWaterCoverage(browser, base) {
   await page.evaluate(() => localStorage.clear());
   await page.reload(); await page.waitForFunction(() => window._appReady === true);
   const r = await page.evaluate(() => {
+    // True when a system of this operator at another location is off by default at target tid.
     const off = (tid, operator) => isCrossTargetDefenseDisabled(tid, { id: 'probe_' + operator, operator });
     const rule = {
       hormuzOman: off('strait_of_hormuz_place_point', 'Oman'), hormuzUae: off('strait_of_hormuz_place_point', 'United Arab Emirates'),
@@ -1122,6 +1386,21 @@ async function checkWaterCoverage(browser, base) {
 // ─────────────────────────────────────────────────────────────────────────────
 // Pk builder
 // ─────────────────────────────────────────────────────────────────────────────
+/**
+ * Section "pk": the Pk table builder page (pk/).
+ * Sets up the builder with its default table. Verifies the 23 × 24 matrix,
+ * default values, zero shading, disabled shots for directed-energy
+ * systems, and the summary count of engageable pairings. UI edits to a
+ * cell and to a tier update the draft, and the draft survives a reload. A
+ * sparse import warns, clamps Pk to 1 and fills gaps with 0. After the
+ * shipped table is re-applied, the tool imports the builder export with no
+ * warnings and shows its name on the badge. Clears both pages' localStorage
+ * keys. Ends with no page errors on either page.
+ *
+ * @param {import('playwright').Browser} browser  shared browser
+ * @param {string} base  server base URL
+ * @returns {Promise<void>} Returns nothing. Records checks; opens and closes two pages.
+ */
 async function checkPkBuilder(browser, base) {
   console.log('\n── pk builder ──');
   const page = await browser.newPage({ viewport: { width: 1400, height: 900 } });
@@ -1164,6 +1443,21 @@ async function checkPkBuilder(browser, base) {
 // ─────────────────────────────────────────────────────────────────────────────
 // Doctrine builder
 // ─────────────────────────────────────────────────────────────────────────────
+/**
+ * Section "doctrine": the doctrine builder page (doctrine/).
+ * Sets up the builder with the shipped doctrine. Verifies that the type
+ * order and column counts match data/doctrine.json, and that an import
+ * drops unknown ids and types with warnings. Verifies locked systems: the
+ * F-15I card shows a lock and no remove button, keeps its index when
+ * another card moves past it, cannot be removed, and is listed in the
+ * export's "locked". The tool imports the builder export with no warnings
+ * and shows its name on the badge. Clears both pages' localStorage keys.
+ * Ends with no page errors on either page.
+ *
+ * @param {import('playwright').Browser} browser  shared browser
+ * @param {string} base  server base URL
+ * @returns {Promise<void>} Returns nothing. Records checks; opens and closes two pages.
+ */
 async function checkDoctrineBuilder(browser, base) {
   console.log('\n── doctrine builder ──');
   const page = await browser.newPage({ viewport: { width: 1500, height: 900 } });
@@ -1193,6 +1487,7 @@ async function checkDoctrineBuilder(browser, base) {
   check(r2b.locked && r2b.lockIcon && r2b.noRemove, 'doctrine: locked card shows a lock and no remove button');
   check(r2b.idxBefore === 2 && r2b.idxAfter === 2 && r2b.movedFirst === 'fa18_patrol', 'doctrine: moving another card past the locked one leaves it at its index');
   check(r2b.stillThere && JSON.stringify(r2b.exportLocked) === '["f15i_patrol"]', 'doctrine: locked card cannot be removed and the export carries locked');
+  // This re-apply has no check after it; the next line replaces it with the shipped doctrine.
   await page.evaluate(() => window._doctrineApplyData(JSON.parse(JSON.stringify({ version: '1.0', typeOrder: ['mrbm', 'srbm', 'cruise_missile', 'drone_jet', 'drone', 'fpv'], engage: window._doctrineBuildExport('d').engage }))));
   await page.evaluate(async () => { const raw = await fetch('data/doctrine.json').then(r => r.json()); window._doctrineApplyData(raw); });
   const exported = await page.evaluate(() => window._doctrineBuildExport('Round Trip'));
@@ -1208,6 +1503,25 @@ async function checkDoctrineBuilder(browser, base) {
 // ─────────────────────────────────────────────────────────────────────────────
 // Blue builder — type-ahead System / Operator boxes, Enter moves field to field
 // ─────────────────────────────────────────────────────────────────────────────
+/**
+ * Section "blue": the Blue (laydown) builder page (blue/), mostly by keyboard.
+ * Sets up an empty laydown and works on the Doha card. Verifies that
+ * opening the add form focuses System with a grouped list, and that "Pat"
+ * lists Patriot first, then the patrols. Enter moves System → Quantity →
+ * Operator → Chips → Notes, and a keyboard-only entry adds the system, then
+ * the form closes and reopens with defaults. A patrol or a preset locks
+ * Quantity. A non-matching operator shows a message and reverts on blur.
+ * Clicking an option selects it. Fractional chips are accepted and bad
+ * chips refused. Verifies click-to-edit of a row's chip count (Enter and
+ * click-away save, Escape cancels, bad text refused), its persistence over
+ * a reload, and that row edits keep an open add form. It also checks the
+ * type-ahead matching rules, the export values, and the export file names
+ * (blank, typed, no doubled suffix). Clears the builder's localStorage key.
+ *
+ * @param {import('playwright').Browser} browser  shared browser
+ * @param {string} base  server base URL
+ * @returns {Promise<void>} Returns nothing. Records checks; opens and closes one page.
+ */
 async function checkBlueBuilder(browser, base) {
   console.log('\n── blue builder ──');
   const page = await browser.newPage({ viewport: { width: 1400, height: 900 } });
@@ -1218,6 +1532,8 @@ async function checkBlueBuilder(browser, base) {
   await page.reload(); await page.waitForFunction(() => window._blueReady === true);
   await page.evaluate(() => window._blueApplyData({ version: '1.0', defaults: {} }));   // start empty
 
+  // Small helpers: active() = class of the focused element; labels(sel) = option labels of a
+  // type-ahead list; entries() = Doha's entries in the builder state; center(sel) = scroll into view.
   const card   = '#tc-doha';
   const active = () => page.evaluate(() => document.activeElement?.className || '');
   const labels = sel => page.$$eval(`${sel} .ta-option .ta-option-label`, els => els.map(e => e.textContent));
@@ -1311,6 +1627,8 @@ async function checkBlueBuilder(browser, base) {
   check(stayed.includes('tc-chips') && nas && nas.chips === 0.5, 'blue: chips accept 0.5 typed in the form; "abc" is refused and focus stays ' + JSON.stringify(nas));
 
   // Click-to-edit an added system's chips: Enter saves, clicking away saves, Escape cancels, bad text is refused
+  // rowChip(sys): chip label text on the row of that system. clickChip(sys): click that label.
+  // Both find the row by the system's index in the Doha entries (rows follow entry order).
   const rowChip = async sys => page.evaluate(([c, s]) => { const i = window._blueState().laydown.doha.findIndex(e => e.system === s);
     return document.querySelectorAll(`${c} .tc-defense-row`)[i]?.querySelector('.tc-chips-edit')?.textContent; }, [card, sys]);
   const clickChip = async sys => { const i = (await entries()).findIndex(e => e.system === sys);
@@ -1340,7 +1658,8 @@ async function checkBlueBuilder(browser, base) {
 
   // Matching rules
   const m = await page.evaluate(() => {
-    const sys = systemTypeAheadItems(), ops = operatorTypeAheadItems(), first = (items, q, n = 1) => typeAheadFilter(items, q).slice(0, n).map(i => i.id).join(',');
+    // first(items, q, n): ids of the top n matches for query q, joined by commas.
+    const sys = systemTypeAheadItems(), ops = operatorTypeAheadItems(), first =(items, q, n = 1) => typeAheadFilter(items, q).slice(0, n).map(i => i.id).join(',');
     return { thaad: first(sys, 'thaad'), sm: first(sys, 'sm', 3), dome: first(sys, 'dome'), f15: first(sys, 'f15'), nasams: first(sys, 'nasams'),
              uae: first(ops, 'uae'), us: first(ops, 'us'), arab: first(ops, 'arab', 2), zzz: typeAheadFilter(sys, 'zzz').length };
   });
@@ -1354,6 +1673,7 @@ async function checkBlueBuilder(browser, base) {
         'blue: export carries the typed and edited chip counts (3, 1.25)');
 
   // Export names: blank → blue_laydown_<date>_<time> for both the file and its name; a typed name is kept
+  // dlName(): click Export, wait for the download, return its file name and the "name" field inside.
   const dlName = async () => { const [d] = await Promise.all([page.waitForEvent('download'), page.click('#btn-export-laydown')]);
     return { file: d.suggestedFilename(), name: JSON.parse(fs.readFileSync(await d.path(), 'utf8')).name }; };
   await page.fill('#laydown-name', ''); const n1 = await dlName();
@@ -1370,6 +1690,21 @@ async function checkBlueBuilder(browser, base) {
 // ─────────────────────────────────────────────────────────────────────────────
 // Red builder — type-ahead Platform box, Enter to Salvo, Enter adds
 // ─────────────────────────────────────────────────────────────────────────────
+/**
+ * Section "red": the Red (attack) builder page (red/), mostly by keyboard.
+ * Sets up the builder with its localStorage key cleared and works in the
+ * first attack column. Verifies that clicking the empty Platform box lists
+ * platforms grouped by threat type, and that "Fat" + Enter moves to Salvo
+ * with the first salvo size. Typing 12 + Enter adds 12 × Fateh-110 and
+ * returns to an empty Platform box. "mrbm" lists the MRBMs with tags, and
+ * Tab takes the highlighted platform. Verifies the export file names
+ * (blank, typed, no doubled suffix). Clears the builder's localStorage key.
+ * Ends with no page errors.
+ *
+ * @param {import('playwright').Browser} browser  shared browser
+ * @param {string} base  server base URL
+ * @returns {Promise<void>} Returns nothing. Records checks; opens and closes one page.
+ */
 async function checkRedBuilder(browser, base) {
   console.log('\n── red builder ──');
   const page = await browser.newPage({ viewport: { width: 1400, height: 900 } });
@@ -1407,6 +1742,7 @@ async function checkRedBuilder(browser, base) {
 
   // Export names: blank → red_attacks_<date>_<time>; a typed name is kept
   await page.selectOption(`${col} .rc-target`, 'doha');
+  // dlName(): click Export, wait for the download, return its file name and the "name" field inside.
   const dlName = async () => { const [d] = await Promise.all([page.waitForEvent('download'), page.click('#btn-export-attacks')]);
     return { file: d.suggestedFilename(), name: JSON.parse(fs.readFileSync(await d.path(), 'utf8')).name }; };
   await page.fill('#attacks-name', ''); const n1 = await dlName();
@@ -1422,6 +1758,10 @@ async function checkRedBuilder(browser, base) {
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Main
+// Runs the selected sections in order with one shared browser. The run order
+// differs from the order of the functions above. The browser and server
+// always close, also after an exception; then the total is printed and the
+// exit code set.
 // ─────────────────────────────────────────────────────────────────────────────
 const { server, base } = await startServer();
 const browser = await chromium.launch();

@@ -1,15 +1,24 @@
 /**
  * applyEngagement.test.js — the core kill and magazine arithmetic.
  * Pure and deterministic: no catalogs, no rng.
+ *
+ * Runs in: Vitest (`npm test`).
+ * Fixtures: none. Each test calls applyEngagement() from js/engine.js (through
+ * tests/setup.js) with literal numbers:
+ *   applyEngagement(threats, P per engaged threat, magazine, shots per threat,
+ *                   [partial-probability function]).
+ * The kill count is the rounded expected value (Math.round, so x.5 rounds up).
  */
 
 import { describe, it, expect } from 'vitest';
 import { applyEngagement }      from './setup.js';
 
+// Full engagements only: rounding of expected kills, the magazine limit
+// floor(magazine / shots), fractional shots, zero threats and P = 0.
 describe('applyEngagement — kinetic', () => {
 
   it('kills everything when P = 1 and the magazine suffices', () => {
-    const r = applyEngagement(10, 1.0, 30, 2);
+    const r = applyEngagement(10, 1.0, 30, 2);   // 10 engaged × 2 shots = 20 used, 30 − 20 = 10 left
     expect(r).toEqual({ killed: 10, survived: 0, engaged: 10, interceptorsUsed: 20, magazineRemaining: 10, note: null, partial: null });
   });
 
@@ -20,6 +29,7 @@ describe('applyEngagement — kinetic', () => {
 
   it('caps engagements at floor(magazine / shots)', () => {
     const r = applyEngagement(10, 1.0, 5, 2);   // 5 interceptors, 2 each → 2 engaged
+    // No partial function is given, so the 1 leftover interceptor stays in the magazine.
     expect(r.killed).toBe(2);
     expect(r.survived).toBe(8);
     expect(r.magazineRemaining).toBe(1);
@@ -32,6 +42,7 @@ describe('applyEngagement — kinetic', () => {
 
   it('allows fractional shots and leaves a fractional magazine', () => {
     const r = applyEngagement(3, 1.0, 10, 1.5);   // floor(10/1.5) = 6 ≥ 3 → all engaged
+    // 3 × 1.5 = 4.5 used, 10 − 4.5 = 5.5 left.
     expect(r.killed).toBe(3);
     expect(r.magazineRemaining).toBeCloseTo(5.5);
   });
@@ -42,13 +53,16 @@ describe('applyEngagement — kinetic', () => {
   });
 
   it('kills nothing at P = 0 but still spends interceptors', () => {
-    const r = applyEngagement(4, 0, 10, 2);
+    const r = applyEngagement(4, 0, 10, 2);   // 4 engaged × 2 shots = 8 used, 2 left
     expect(r.killed).toBe(0);
     expect(r.magazineRemaining).toBe(2);
   });
 });
 
+// The partial final engagement: when a partial-probability function is
+// given, leftover interceptors fire at one more threat at a reduced P.
 describe('applyEngagement — partial final engagement', () => {
+  // Partial-probability function for a per-shot Pk of 0.5: 1 − 0.5^shotsLeft.
   const half = shotsLeft => 1 - Math.pow(0.5, shotsLeft);   // per-shot 0.5
 
   it('spends leftover rounds on one more threat at the reduced probability', () => {
@@ -62,21 +76,21 @@ describe('applyEngagement — partial final engagement', () => {
   });
 
   it('does nothing extra when the magazine divides evenly', () => {
-    const r = applyEngagement(10, 0.875, 6, 3, half);
+    const r = applyEngagement(10, 0.875, 6, 3, half);   // 6 / 3 = 2 full, no leftover
     expect(r.engaged).toBe(2);
     expect(r.partial).toBeNull();
     expect(r.magazineRemaining).toBe(0);
   });
 
   it('does nothing extra when every threat already had a full engagement', () => {
-    const r = applyEngagement(2, 0.875, 7, 3, half);
+    const r = applyEngagement(2, 0.875, 7, 3, half);   // 2 threats × 3 = 6 used, 1 left unused
     expect(r.engaged).toBe(2);
     expect(r.partial).toBeNull();
     expect(r.magazineRemaining).toBe(1);
   });
 
   it('turns a too-low magazine into one reduced engagement instead of nothing', () => {
-    const r = applyEngagement(5, 0.875, 1, 3, half);
+    const r = applyEngagement(5, 0.875, 1, 3, half);   // 0 full engagements; 1 shot at P 0.5
     expect(r.engaged).toBe(1);
     expect(r.partial).toEqual({ shots: 1, P: 0.5 });
     expect(r.killed).toBe(1);   // round(0.5) = 1
@@ -92,10 +106,12 @@ describe('applyEngagement — partial final engagement', () => {
   });
 });
 
+// Shots per threat 0 (directed energy): every threat is engaged and the
+// magazine does not change, even when it is 0.
 describe('applyEngagement — directed energy (shots 0)', () => {
 
   it('never touches the magazine', () => {
-    const r = applyEngagement(10, 0.3, 999, 0);
+    const r = applyEngagement(10, 0.3, 999, 0);   // 10 × 0.3 = 3 killed
     expect(r.killed).toBe(3);
     expect(r.survived).toBe(7);
     expect(r.magazineRemaining).toBe(999);

@@ -5,6 +5,44 @@
  *   1. On load: fetch data.json as the baseline
  *   2. Merge with any user modifications stored in localStorage
  *   3. All mutations are saved to localStorage immediately
+ *
+ * What the file is for: the controller of the main tool page. It loads the
+ * data files, keeps the session state, renders the left panel (target,
+ * defense cards, CAP moves) and the right panel (attack builder, manifest
+ * with its Layers editor, attack queue, results panel with ⚙ overrides, the
+ * CAP positions strip and the outside-doctrine bar), runs attacks through
+ * the engine, keeps the simulation history (replays and propagation of
+ * changes), performs reloads, imports and exports files and builds the PDF
+ * report. See docs/ENGAGEMENT.md for the engagement model.
+ *
+ * Where it runs: in the browser, loaded last by index.html, after prng.js,
+ * engagement-models.js, engine.js, leaflet.js, catalog.js, simulate.js and
+ * ui.js. It is a classic script: every top-level name is a global.
+ *
+ * Globals used from other files: DEFENSE_CATALOG, PLATFORM_CATALOG,
+ * THREAT_TYPES, ENGAGEMENT_MODELS, buildDefenseCatalog, buildPlatformCatalog,
+ * normalizePkTable, normalizeDoctrine, systemThreatTypes, pkCell,
+ * createDrawLog, allEngagements, applyEngagement (engine.js and
+ * engagement-models.js); runSimulation (simulate.js); TIER_COLORS,
+ * TIER_LABELS, THREAT_TYPE_LABELS, THREAT_TYPE_ICONS (catalog.js);
+ * showModal, _resolveModal, showToast (ui.js); window._getSeed and
+ * window._setSeed (prng.js); L (Leaflet).
+ *
+ * Inputs: data/data.json, targets.json, defenses.json, attacks.json,
+ * defaults.json, presets.json, pk-table.json, doctrine.json, attrition.json;
+ * files the user imports (laydown, attacks, Pk table, doctrine).
+ *
+ * Outputs: localStorage keys threatmodel_targets_v2 (catalog with laydown),
+ * _mag_v2 (magazines), _laydown_name_v2, _attack_name_v2, _session_v2
+ * (target, manifest, queue, per-target cache, pending CAP moves),
+ * _history_v2 (simHistory and cursor), _seed_v2, threatmodel_pk_v1 and
+ * threatmodel_doctrine_v1 (imported overrides); a downloaded laydown JSON
+ * file; the print document in #print-root (Export PDF).
+ *
+ * Hooks for automation (scripts/batch-sim.js, scripts/e2e-check.js):
+ * window._appReady, _importLaydownDirect, _importAttackQueueDirect,
+ * _simulateQueueDirect, _getSimulationResults, _importPkTableDirect,
+ * _importDoctrineDirect, applyLayerOverride and clearLayerOverride.
  */
 
 const STORAGE_KEY      = 'threatmodel_targets_v2';
@@ -42,7 +80,7 @@ let appPresets         = [];  // defense group presets from data/presets.json
 let appAttrition       = null; // organic attrition rates from data/attrition.json
 
 let selectedTargetId   = null;
-let attackManifest     = [];   // [{platformId, count}]
+let attackManifest     = [];   // [{platformId, count, layers?}]; layers: { defId: incoming count }
 let globalMagState     = {};   // defId → magazineRemaining (flat, global — shared across all targets)
 let _manifestUnchanged = false; // true once a sim has run; reset whenever manifest/target/defenses change
 
@@ -51,7 +89,9 @@ let lastSimResults  = null;   // stored after each simulation run for override r
 let lastSimTarget   = null;   // stored alongside lastSimResults
 let lastSimDefenses = [];     // allDefenses passed to the last runSimulation call
 let preSimMagState  = {};     // snapshot of globalMagState before the last simulation depleted it
-let manualOverrides = {};     // { [threatType]: { [defId]: { survived:number, disengaged:bool } } }
+// manualOverrides: { [threatType]: { [platformId]: { [defId]: { incoming?, killed?,
+//   survived?, used?, disengaged? } } } } for the shown attack (see _changeOverrides).
+let manualOverrides = {};     // see the comment above
 let lastSimSnapshotId = null; // id of the history snapshot that recorded lastSimResults
 
 // ── Simulation history ────────────────────────────────────────────────────────
@@ -86,18 +126,38 @@ let activeDoctrineHash = '';
 
 // ── Magazine state helpers ────────────────────────────────────────────────────
 
-/** Return the global magazine state (keyed by def.id). */
+/**
+ * Return the global magazine state (keyed by def.id).
+ *
+ * @returns {Object<string, number>} the live globalMagState object (not a copy);
+ *   a missing key means the entry is full
+ */
 function getMagState() { return globalMagState; }
 
-/** Remove one defense's magazine entry (causes next read to return full loadout). */
+/**
+ * Remove one defense's magazine entry (causes next read to return full loadout).
+ *
+ * @param {string} defId  defense entry id
+ * Returns nothing. Mutates globalMagState; does not save to localStorage.
+ */
 function deleteMagEntry(defId) { delete globalMagState[defId]; }
 
-/** Set one defense's remaining interceptor count. */
+/**
+ * Set one defense's remaining interceptor count.
+ *
+ * @param {string} defId  defense entry id
+ * @param {number} value  interceptors loaded now (can be fractional, e.g. THAAD halves)
+ * Returns nothing. Mutates globalMagState; does not save to localStorage.
+ */
 function setMagEntry(defId, value) { globalMagState[defId] = value; }
 
 /**
  * Clear magazine entries for all defenses assigned DIRECTLY to a target.
  * Cross-target defenses owned by other targets are intentionally left alone.
+ *
+ * @param {string} targetId  target whose own entries are reset
+ * Returns nothing. Mutates globalMagState (entries with fewer chips than systems
+ * get their reduced starting magazine again); does not save to localStorage.
  */
 function clearMagStateForTarget(targetId) {
   for (const def of getTargetDefenses(targetId)) {
@@ -109,7 +169,13 @@ function clearMagStateForTarget(targetId) {
   }
 }
 
-/** True when an entry id is also listed at a location other than targetId. */
+/**
+ * True when an entry id is also listed at a location other than targetId.
+ *
+ * @param {string} defId     defense entry id
+ * @param {string} targetId  location to exclude from the search
+ * @returns {boolean} true when another catalog target lists the same entry id
+ */
 function isListedElsewhere(defId, targetId) {
   return appTargetCatalog.some(t => t.id !== targetId && (t.defenses || []).some(d => d.id === defId));
 }
@@ -121,6 +187,10 @@ function isListedElsewhere(defId, targetId) {
  * Aviv from F-15E #2 at Al Dhafra. A type with one patrol is not numbered.
  * An older laydown's patrol listed at several locations is one patrol and
  * keeps one number everywhere.
+ *
+ * Scans appTargetCatalog on every call (no caching).
+ *
+ * @returns {Map<string, number>} entry id → patrol number (only numbered patrols)
  */
 function patrolNumbers() {
   const bySystem = new Map();
@@ -133,11 +203,18 @@ function patrolNumbers() {
     }
   }
   const out = new Map();
+  // Number a system's patrols only when it has two or more distinct entry ids.
   for (const ids of bySystem.values()) if (ids.length > 1) ids.forEach((id, i) => out.set(id, i + 1));
   return out;
 }
 
-/** Display name for an entry: the system name, plus "#n" for a numbered patrol. */
+/**
+ * Display name for an entry: the system name, plus "#n" for a numbered patrol.
+ *
+ * @param {string} defId     defense entry id
+ * @param {string} baseName  system display name
+ * @returns {string} e.g. "F-15E #2", or baseName unchanged
+ */
 function defLabel(defId, baseName) {
   const n = patrolNumbers().get(defId);
   return n ? `${baseName} #${n}` : baseName;
@@ -160,19 +237,34 @@ function defLabel(defId, baseName) {
 // chips starts empty. Files written before the rename used `reloads` for the
 // same total; that field is still read as a fallback.
 
-/** Parse a file-level `chips` value (absent or invalid → 1). */
+/**
+ * Parse a file-level `chips` value (absent or invalid → 1).
+ *
+ * @param {*} raw  value from the file (number, numeric string, null or '')
+ * @returns {number} chip total, never below 0
+ */
 function parseLoadouts(raw) {
   if (raw == null || raw === '') return 1;
   const n = parseFloat(raw);
   return Number.isFinite(n) ? Math.max(0, n) : 1;
 }
 
-/** defenses.json `batteries` for a system (1 when unspecified). */
+/**
+ * defenses.json `batteries` for a system (1 when unspecified).
+ *
+ * @param {string} systemId  defense system id
+ * @returns {number} batteries in one file unit of that system
+ */
 function _batteriesPerSystem(systemId) {
   return appDefenseSystems.find(s => s.id === systemId)?.batteries ?? 1;
 }
 
-/** Interceptors in one chip for this entry's system (0 = no magazine). */
+/**
+ * Interceptors in one chip for this entry's system (0 = no magazine).
+ *
+ * @param {object} def  defense entry (reads def.system)
+ * @returns {number} magazinePerBattery × batteries; a shared patrol asset's whole magazine
+ */
 function chipSizeFor(def) {
   const catalog    = DEFENSE_CATALOG[def.system];
   const perBattery = catalog?.magazinePerBattery || 0;
@@ -180,7 +272,12 @@ function chipSizeFor(def) {
   return catalog.isShared ? perBattery : perBattery * _batteriesPerSystem(def.system);
 }
 
-/** Number of systems (file units) in an in-memory entry; a patrol asset is 1. */
+/**
+ * Number of systems (file units) in an in-memory entry; a patrol asset is 1.
+ *
+ * @param {object} def  defense entry (in-memory quantity is in batteries)
+ * @returns {number} quantity ÷ batteries per system (can be fractional for hand edits)
+ */
 function systemsInEntry(def) {
   if (DEFENSE_CATALOG[def.system]?.isShared) return 1;
   return (def.quantity || 1) / _batteriesPerSystem(def.system);
@@ -195,12 +292,15 @@ function systemsInEntry(def) {
  * @param {object} d        raw entry from the file
  * @param {object} target   the target that owns the entry
  * @param {number} [qty]    validated file-unit quantity (defaults to d.quantity or 1)
+ * @returns {object} new in-memory entry; `chips` is removed, `loadouts`, `reloads`
+ *   and `reloadUnit: 'chip'` are added
  */
 function _ingestDefenseEntry(d, target, qty = d.quantity ?? 1) {
   const sysData  = appDefenseSystems.find(s => s.id === d.system);
   const isShared = !!(sysData?.shared || DEFENSE_CATALOG[d.system]?.isShared);
   const chips    = parseLoadouts(d.chips ?? d.reloads);
   const systems  = isShared ? 1 : qty;
+  // Drop the file's `chips` field: in memory the total lives in `loadouts`.
   const { chips: _chips, ...rest } = d;
   return {
     ...rest,
@@ -216,6 +316,9 @@ function _ingestDefenseEntry(d, target, qty = d.quantity ?? 1) {
  * Apply the starting magazine implied by an entry's chips. With at least one
  * chip per system the entry starts full (the absence of a key). With fewer,
  * it starts with chips × chip size interceptors; 0 chips starts empty.
+ *
+ * @param {object} def  defense entry with `loadouts` (entries without it are skipped)
+ * Returns nothing. Writes globalMagState[def.id] only for a reduced starting load.
  */
 function _applyInitialMagazine(def) {
   if (def.loadouts == null) return;
@@ -229,6 +332,9 @@ function _applyInitialMagazine(def) {
  * chips × chip size. Snapped to the nearest half interceptor when within
  * 0.01 (exported chip fractions are rounded to 6 decimals; THAAD's 1.5-shot
  * salvos leave halves), otherwise kept to 6 decimals.
+ *
+ * @param {object} def  defense entry with `loadouts`
+ * @returns {number} starting interceptors
  */
 function _startingMag(def) {
   const x = def.loadouts * chipSizeFor(def);
@@ -245,6 +351,10 @@ function _startingMag(def) {
  * chip data, so a reset cannot hand a spent pool fresh chips. Listings added
  * by hand join the pool. Returns a warning for each asset whose listings
  * disagreed on their chip total.
+ *
+ * @param {string|null} [freshTargetId=null]  target just reset to default, or null
+ * @returns {string[]} warning messages (also written to the console)
+ * Mutates the `loadouts`, `reloads` and `reloadUnit` of every listing in a group.
  */
 function _unifySharedReserves(freshTargetId = null) {
   const groups = new Map();   // def.id → [{ def, targetId }]
@@ -260,6 +370,7 @@ function _unifySharedReserves(freshTargetId = null) {
     if (list.length < 2) continue;
     const withChips = list.filter(x => x.def.loadouts != null);
     if (withChips.length === 0) continue;
+    // Prefer a listing that is not on the freshly reset target.
     const src = (withChips.find(x => x.targetId !== freshTargetId) || withChips[0]).def;
     const totals = [...new Set(withChips.map(x => x.def.loadouts))];
     if (totals.length > 1) {
@@ -275,7 +386,12 @@ function _unifySharedReserves(freshTargetId = null) {
   return warnings;
 }
 
-/** Write one entry's reserve to every listing with the same id (shared assets). */
+/**
+ * Write one entry's reserve to every listing with the same id (shared assets).
+ *
+ * @param {object} def  defense entry whose `reloads` is the new value
+ * Returns nothing. Mutates the other listings; does not save to localStorage.
+ */
 function _syncSharedReserve(def) {
   for (const t of appTargetCatalog) {
     for (const other of t.defenses || []) {
@@ -292,6 +408,10 @@ function _syncSharedReserve(def) {
  *   reserve     = max(0, chips − systems − spent chips)
  * The same rule converts the reload counts stored in history snapshots.
  * Entries ingested by this version carry reloadUnit 'chip' and are skipped.
+ *
+ * @returns {boolean} true when at least one entry was converted
+ * Side effects: mutates appTargetCatalog and the reload states in simHistory,
+ * then saves the catalog (STORAGE_KEY) and the history to localStorage.
  */
 function _migrateReloadUnits() {
   const converted = new Map();   // def.id → def (old unit)
@@ -302,6 +422,8 @@ function _migrateReloadUnits() {
     }
   }
   if (converted.size === 0) return false;
+  // Convert an old whole-entry reload count to reserve chips (see the formula above).
+  // A missing old count means "no reloads spent". Rounds to 6 decimals.
   const toChips = (def, oldReloads) => {
     const systems = systemsInEntry(def);
     const spent   = Math.max(0, def.loadouts - 1 - (oldReloads ?? Math.max(0, def.loadouts - 1))) * systems;
@@ -334,6 +456,10 @@ function _migrateReloadUnits() {
  * Card note for an entry still at a reduced starting load (fewer chips than
  * systems): "(no chips — starts empty)" or "(starts with 2 chips)". Null when
  * the entry starts full or its magazine has moved off the starting value.
+ *
+ * @param {object} def        defense entry
+ * @param {number} remaining  interceptors loaded now
+ * @returns {string|null} note text, or null
  */
 function _startNote(def, remaining) {
   if (def.loadouts == null || def.loadouts >= systemsInEntry(def)) return null;
@@ -342,7 +468,12 @@ function _startNote(def, remaining) {
   return `(starts with ${fmtReloads(def.loadouts)} chip${def.loadouts === 1 ? '' : 's'})`;
 }
 
-/** Find a defense entry by id on any target, or null. */
+/**
+ * Find a defense entry by id on any target, or null.
+ *
+ * @param {string} defId  defense entry id
+ * @returns {object|null} the first listing found in appTargetCatalog order
+ */
 function findDefenseEntryById(defId) {
   for (const t of appTargetCatalog) {
     const def = (t.defenses || []).find(d => d.id === defId);
@@ -351,20 +482,34 @@ function findDefenseEntryById(defId) {
   return null;
 }
 
-/** Reset one defense's magazine to its starting state: full, or partly loaded / empty when it has fewer chips than systems. */
+/**
+ * Reset one defense's magazine to its starting state: full, or partly loaded /
+ * empty when it has fewer chips than systems.
+ *
+ * @param {string} defId  defense entry id
+ * Returns nothing. Mutates globalMagState; does not save to localStorage.
+ */
 function resetMagEntry(defId) {
   delete globalMagState[defId];
   const def = findDefenseEntryById(defId);
   if (def) _applyInitialMagazine(def);
 }
 
-/** Persist global magazine state to localStorage. */
+/**
+ * Persist global magazine state to localStorage.
+ *
+ * Returns nothing. Writes MAG_STORAGE_KEY; ignores storage errors.
+ */
 function saveMagStateToStorage() {
   try { localStorage.setItem(MAG_STORAGE_KEY, JSON.stringify(globalMagState)); }
   catch (e) { /* non-critical */ }
 }
 
-/** Load global magazine state from localStorage. */
+/**
+ * Load global magazine state from localStorage.
+ *
+ * @returns {Object<string, number>} saved magazine map, or {} when absent or unreadable
+ */
 function loadMagStateFromStorage() {
   try {
     const raw = localStorage.getItem(MAG_STORAGE_KEY);
@@ -374,6 +519,12 @@ function loadMagStateFromStorage() {
 
 // ── Session state (selectedTarget, manifest, queue, per-target cache) ─────────
 
+/**
+ * Save the session (selected target, attack manifest, attack queue, per-target
+ * cache and pending CAP moves) to localStorage.
+ *
+ * Returns nothing. Writes SESSION_KEY; ignores storage errors.
+ */
 function saveSessionState() {
   try {
     localStorage.setItem(SESSION_KEY, JSON.stringify({
@@ -386,6 +537,11 @@ function saveSessionState() {
   } catch (e) { /* non-critical */ }
 }
 
+/**
+ * Read the saved session from localStorage.
+ *
+ * @returns {object|null} the object written by saveSessionState, or null
+ */
 function loadSessionStateFromStorage() {
   try {
     const raw = localStorage.getItem(SESSION_KEY);
@@ -395,6 +551,12 @@ function loadSessionStateFromStorage() {
 
 // ── Simulation history ────────────────────────────────────────────────────────
 
+/**
+ * Save the simulation history and its cursor to localStorage.
+ *
+ * Returns nothing. Writes HISTORY_KEY; a failed write (for example, quota
+ * exceeded) logs a warning and the history stays in memory only.
+ */
 function saveHistoryState() {
   try {
     localStorage.setItem(HISTORY_KEY, JSON.stringify({
@@ -406,6 +568,11 @@ function saveHistoryState() {
   }
 }
 
+/**
+ * Read the saved simulation history from localStorage.
+ *
+ * @returns {{simHistory: object[], simHistoryCursor: number}|null} saved state, or null
+ */
 function loadHistoryStateFromStorage() {
   try {
     const raw = localStorage.getItem(HISTORY_KEY);
@@ -415,6 +582,11 @@ function loadHistoryStateFromStorage() {
 
 // ── PRNG seed ─────────────────────────────────────────────────────────────────
 
+/**
+ * Save the current PRNG seed (from prng.js, window._getSeed) to localStorage.
+ *
+ * Returns nothing. Writes SEED_KEY; does nothing when prng.js is not loaded.
+ */
 function saveSeedState() {
   try {
     if (window._getSeed) localStorage.setItem(SEED_KEY, String(window._getSeed()));
@@ -428,8 +600,29 @@ let _minimapMarker = null;        // Leaflet circleMarker instance
 // Data loading & persistence
 // ─────────────────────────────────────────────────────────────────────────────
 
+/**
+ * Load every data file and restore the saved browser state. Called once by
+ * init() at page start, before the catalogs are built.
+ *
+ * Fetches data/data.json, targets.json, defenses.json, attacks.json,
+ * defaults.json, presets.json, pk-table.json, doctrine.json and attrition.json
+ * in parallel. A file that fails to load logs a message and leaves its global
+ * empty (the page still opens).
+ *
+ * Order matters: the default laydown (defaults.json) is stamped on each
+ * target first; then saved targets (STORAGE_KEY) replace whole target objects;
+ * then shared patrol reserves are unified; then starting magazines are seeded.
+ * The saved history, seed and session replace the fresh ones last.
+ *
+ * @returns {Promise<void>}
+ * Side effects: sets the app* catalog globals, globalMagState, simHistory,
+ * simHistoryCursor, attackManifest, attackQueue, perTargetState,
+ * selectedTargetId, pendingCapMoves and the PRNG seed; renders the laydown
+ * and attack name badges.
+ */
 async function loadData() {
   // Fetch all data files in parallel
+  // allSettled (not all): one missing file must not stop the others.
   const [scenarioRes, targetsRes, defensesRes, attacksRes, defaultsRes, presetsRes, pkRes, doctrineRes, attritionRes] = await Promise.allSettled([
     fetch('data/data.json').then(r => r.json()),
     fetch('data/targets.json').then(r => r.json()),
@@ -564,6 +757,7 @@ async function loadData() {
 
   // ── Restore PRNG seed so the next simulation continues the saved sequence ──
   try {
+    // Restore the seed only when prng.js exposes window._setSeed.
     const savedSeed = localStorage.getItem(SEED_KEY);
     if (savedSeed != null && window._setSeed) window._setSeed(parseInt(savedSeed, 10));
   } catch { /* non-critical */ }
@@ -572,6 +766,7 @@ async function loadData() {
   const storedHistory = loadHistoryStateFromStorage();
   if (storedHistory && Array.isArray(storedHistory.simHistory) && storedHistory.simHistory.length > 0) {
     simHistory       = storedHistory.simHistory;
+    // Old saved history without a cursor: go to the last entry.
     simHistoryCursor = typeof storedHistory.simHistoryCursor === 'number'
       ? storedHistory.simHistoryCursor
       : simHistory.length - 1;
@@ -593,6 +788,11 @@ async function loadData() {
   }
 }
 
+/**
+ * Read the saved target catalog (targets with their laydown) from localStorage.
+ *
+ * @returns {object[]|null} saved targets (STORAGE_KEY), or null when absent or unreadable
+ */
 function loadFromStorage() {
   try {
     const raw = localStorage.getItem(STORAGE_KEY);
@@ -600,6 +800,12 @@ function loadFromStorage() {
   } catch { return null; }
 }
 
+/**
+ * Save the target catalog (all targets with their laydown) to localStorage.
+ *
+ * Returns nothing. Writes STORAGE_KEY and shows a toast: "Changes saved" on
+ * success, a storage error otherwise.
+ */
 function saveToStorage() {
   try {
     localStorage.setItem(STORAGE_KEY, JSON.stringify(appTargetCatalog));
@@ -610,6 +816,15 @@ function saveToStorage() {
 }
 
 
+/**
+ * Reset to Default: ask the user to confirm, then delete every saved key
+ * (targets, magazines, names, session, history, seed, Pk table, doctrine)
+ * and reload the page.
+ *
+ * @returns {Promise<void>}
+ * Side effects: clears this tool's localStorage keys and reloads the page.
+ * Does nothing when the user cancels.
+ */
 async function resetData() {
   const confirmed = await showModal({
     title:   'Reset to Default?',
@@ -639,6 +854,13 @@ async function resetData() {
 // Delegates to buildDefenseCatalog() / buildPlatformCatalog() in engine.js.
 // ─────────────────────────────────────────────────────────────────────────────
 
+/**
+ * Rebuild DEFENSE_CATALOG and PLATFORM_CATALOG (engine.js globals) from the
+ * loaded defenses.json and attacks.json data.
+ *
+ * Returns nothing. Mutates the two catalog objects in place (other scripts
+ * hold references to them, so they are cleared, not replaced).
+ */
 function mergeLoadedData() {
   // Clear existing entries — JSON files are the only source of truth
   for (const key of Object.keys(DEFENSE_CATALOG))  delete DEFENSE_CATALOG[key];
@@ -658,20 +880,39 @@ function mergeLoadedData() {
 // the user import replacements, which persist in localStorage.
 // ─────────────────────────────────────────────────────────────────────────────
 
-/** Small stable hash of a JSON-serialisable value (djb2, 8 hex chars). */
+/**
+ * Small stable hash of a JSON-serialisable value (djb2, 8 hex chars).
+ *
+ * @param {*} value  any JSON-serialisable value (key order affects the hash)
+ * @returns {string} 8 lowercase hex characters
+ */
 function _hashJson(value) {
   const str = JSON.stringify(value);
   let h = 5381;
+  // djb2: h = h × 33 + char; `| 0` keeps h a signed 32-bit integer.
   for (let i = 0; i < str.length; i++) h = ((h << 5) + h + str.charCodeAt(i)) | 0;
+  // `>>> 0` makes it unsigned before the hex conversion.
   return (h >>> 0).toString(16).padStart(8, '0');
 }
 
+/**
+ * Read a stored Pk table or doctrine override from localStorage.
+ *
+ * @param {string} key  PK_STORAGE_KEY or DOCTRINE_STORAGE_KEY
+ * @returns {{name: string, data: object}|null} the stored override, or null
+ */
 function _loadStoredConfig(key) {
   try { const raw = localStorage.getItem(key); return raw ? JSON.parse(raw) : null; }
   catch { return null; }
 }
 
-/** Read a File as JSON (rejects with a readable message). */
+/**
+ * Read a File as JSON (rejects with a readable message).
+ *
+ * @param {File} file  file chosen in a file input
+ * @returns {Promise<*>} the parsed JSON; rejects with Error('invalid JSON: …')
+ *   or Error('could not read file')
+ */
 function _readJsonFile(file) {
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
@@ -684,6 +925,12 @@ function _readJsonFile(file) {
 /**
  * Make a Pk table the active one: normalise it against the catalogs, record
  * its name and hash, optionally persist the raw file, refresh the badge.
+ *
+ * @param {object} raw   Pk table file contents ({ version, name, tiers, cells })
+ * @param {string} [name]  display name (falls back to raw.name, then 'Custom')
+ * @param {{persist?: boolean}} [opts]  persist: save raw to PK_STORAGE_KEY
+ * Side effects: sets activePkTable, activePkName, activePkHash; rewrites
+ * catalog canEngage lists; updates the "pk-badge" header badge.
  * @returns {string[]} normalisation warnings
  */
 function _applyPkTable(raw, name, { persist = false } = {}) {
@@ -705,6 +952,8 @@ function _applyPkTable(raw, name, { persist = false } = {}) {
  * Pk > 0 against (at least one platform of the type) in the active Pk
  * table. That is what a system CAN engage; effectiveAgainst (from the
  * doctrine) is what it is chosen to engage.
+ *
+ * Returns nothing. Mutates DEFENSE_CATALOG[*].canEngage.
  */
 function _refreshCapabilities() {
   for (const sys of Object.values(DEFENSE_CATALOG)) {
@@ -716,7 +965,12 @@ function _refreshCapabilities() {
   }
 }
 
-/** Threat types a system can engage or the doctrine has it engage, in THREAT_TYPES order. */
+/**
+ * Threat types a system can engage or the doctrine has it engage, in THREAT_TYPES order.
+ *
+ * @param {object} catalog  DEFENSE_CATALOG entry (may be undefined)
+ * @returns {string[]} union of canEngage and effectiveAgainst
+ */
 function _engageableTypes(catalog) {
   const all = new Set([...(catalog?.canEngage || []), ...(catalog?.effectiveAgainst || [])]);
   return THREAT_TYPES.filter(t => all.has(t));
@@ -726,11 +980,17 @@ function _engageableTypes(catalog) {
  * Threat chips for a defense card: the types the doctrine has the system
  * engage, then dimmed the types it can engage (Pk > 0) that the doctrine
  * leaves out. restrictTo (a cross-target range limit) filters both.
+ *
+ * @param {object} catalog  DEFENSE_CATALOG entry
+ * @param {string[]|null} [restrictTo=null]  threat types in range, or null for all
+ * @returns {string} HTML for the chips (doctrine chips first, then dimmed chips)
  */
 function _threatChipsHtml(catalog, restrictTo = null) {
+  // keep(t): true when threat type t is in range (no restriction keeps all).
   const keep  = t => !restrictTo || restrictTo.includes(t);
   const doc   = (catalog?.effectiveAgainst || []).filter(keep);
   const extra = (catalog?.canEngage || []).filter(t => keep(t) && !(catalog?.effectiveAgainst || []).includes(t));
+  // chip(t, off): HTML of one chip; off = dimmed "capable, outside doctrine" style.
   const chip  = (t, off) => `<span class="threat-chip threat-${t}${off ? ' threat-chip--off-doctrine' : ''}"`
     + `${off ? ' title="Can engage (Pk > 0), but the doctrine does not use it against this threat"' : ''}>`
     + `${THREAT_TYPE_ICONS[t] || ''} ${THREAT_TYPE_LABELS[t] || t}</span>`;
@@ -742,6 +1002,13 @@ function _threatChipsHtml(catalog, restrictTo = null) {
  * Make a doctrine the active one. Also rewrites every catalog entry's
  * effectiveAgainst list from the doctrine: that list drives the capability
  * chips on defense cards and the cross-target range filter.
+ *
+ * @param {object} raw   doctrine file contents ({ version, name, typeOrder, engage })
+ * @param {string} [name]  display name (falls back to raw.name, then 'Custom')
+ * @param {{persist?: boolean}} [opts]  persist: save raw to DOCTRINE_STORAGE_KEY
+ * Side effects: sets activeDoctrine, activeDoctrineName, activeDoctrineHash;
+ * rewrites catalog effectiveAgainst (and canEngage when a Pk table is active);
+ * updates the "doctrine-badge" header badge.
  * @returns {string[]} normalisation warnings
  */
 function _applyDoctrine(raw, name, { persist = false } = {}) {
@@ -759,7 +1026,13 @@ function _applyDoctrine(raw, name, { persist = false } = {}) {
   return warnings;
 }
 
-/** Load the stored overrides if present, else the shipped defaults. Called once in init(). */
+/**
+ * Load the stored overrides if present, else the shipped defaults. Called once in init().
+ *
+ * Returns nothing. Activates one Pk table and one doctrine (see _applyPkTable
+ * and _applyDoctrine) and logs any normalisation warnings to the console.
+ * Must run after mergeLoadedData(), because normalisation needs the catalogs.
+ */
 function applyEngagementConfig() {
   const storedPk  = _loadStoredConfig(PK_STORAGE_KEY);
   const storedDoc = _loadStoredConfig(DOCTRINE_STORAGE_KEY);
@@ -771,16 +1044,34 @@ function applyEngagementConfig() {
   if (docW.length) console.warn('[doctrine] warnings:', docW);
 }
 
-/** The engagement-config reference recorded in every history snapshot. */
+/**
+ * The engagement-config reference recorded in every history snapshot.
+ *
+ * @returns {{pkName: string, pkHash: string, doctrineName: string, doctrineHash: string}}
+ */
 function _engagementConfigRef() {
   return { pkName: activePkName, pkHash: activePkHash, doctrineName: activeDoctrineName, doctrineHash: activeDoctrineHash };
 }
 
-/** True if a snapshot's engagement config differs from the active one. */
+/**
+ * True if a snapshot's engagement config differs from the active one.
+ *
+ * @param {object|null|undefined} ref  snapshot.engagementConfig (from _engagementConfigRef)
+ * @returns {boolean} false when ref is missing (older snapshots), else true when
+ *   the Pk table hash or the doctrine hash differs
+ */
 function _configDiffers(ref) {
   return !!ref && (ref.pkHash !== activePkHash || ref.doctrineHash !== activeDoctrineHash);
 }
 
+/**
+ * Show the active Pk table or doctrine name in its header badge.
+ *
+ * @param {string} id    badge element id ('pk-badge' or 'doctrine-badge')
+ * @param {string} name  configuration name; any name other than 'Default'
+ *   gets the "custom" style
+ * Returns nothing. Updates the badge text and class.
+ */
 function renderConfigBadge(id, name) {
   const badge = document.getElementById(id);
   if (!badge) return;
@@ -788,13 +1079,26 @@ function renderConfigBadge(id, name) {
   badge.classList.toggle('config-badge--custom', !!name && name !== 'Default');
 }
 
-/** Invalidate the current result after a configuration change (the next run uses the new config). */
+/**
+ * Invalidate the current result after a configuration change (the next run uses the new config).
+ *
+ * Returns nothing. Clears _manifestUnchanged, hides the results panel and
+ * re-renders the selected target's defense panel.
+ */
 function _afterConfigChange() {
   _manifestUnchanged = false;
   document.getElementById('simulation-results')?.classList.add('hidden');
   if (selectedTargetId) renderDefenseLayers(selectedTargetId);
 }
 
+/**
+ * Show the result of a Pk table or doctrine import as a toast.
+ *
+ * @param {string}   prefix    message start, e.g. 'Pk table "X" loaded'
+ * @param {string[]} warnings  normalisation warnings (logged to the console)
+ * @param {string}   logTag    console prefix, e.g. '[importPkTable]'
+ * Returns nothing. Shows a toast (error style when there are warnings).
+ */
 function _toastImport(prefix, warnings, logTag) {
   let msg = prefix + '.';
   if (warnings.length) {
@@ -804,7 +1108,15 @@ function _toastImport(prefix, warnings, logTag) {
   showToast(msg, warnings.length > 0);
 }
 
-/** Interactive import of a Pk table file (header button). */
+/**
+ * Interactive import of a Pk table file (header button "Import Pk Table").
+ *
+ * @param {File} file  JSON file chosen by the user; must contain a "cells" object
+ * @returns {Promise<void>}
+ * Side effects: activates and persists the table, hides the current result,
+ * re-renders the defense panel and shows a toast. A bad file only shows an
+ * error toast.
+ */
 async function importPkTable(file) {
   let data;
   try { data = await _readJsonFile(file); }
@@ -812,12 +1124,21 @@ async function importPkTable(file) {
   if (!data || typeof data.cells !== 'object' || Array.isArray(data.cells)) {
     showToast('Import failed — file must contain a "cells" object.', true); return;
   }
+  // Name: the file's "name" field, else the file name without ".json".
   const warnings = _applyPkTable(data, data.name || file.name.replace(/\.json$/i, ''), { persist: true });
   _afterConfigChange();
   _toastImport(`Pk table "${activePkName}" loaded`, warnings, '[importPkTable]');
 }
 
-/** Interactive import of a doctrine file (header button). */
+/**
+ * Interactive import of a doctrine file (header button "Import Doctrine").
+ *
+ * @param {File} file  JSON file chosen by the user; must contain "typeOrder" and "engage"
+ * @returns {Promise<void>}
+ * Side effects: activates and persists the doctrine, hides the current result,
+ * re-renders the defense panel and shows a toast. A bad file only shows an
+ * error toast.
+ */
 async function importDoctrine(file) {
   let data;
   try { data = await _readJsonFile(file); }
@@ -830,7 +1151,16 @@ async function importDoctrine(file) {
   _toastImport(`Doctrine "${activeDoctrineName}" loaded`, warnings, '[importDoctrine]');
 }
 
-/** Batch hook: apply a parsed Pk table without a file picker. */
+/**
+ * Batch hook: apply a parsed Pk table without a file picker.
+ * Used by scripts/batch-sim.js (--pk) and scripts/e2e-check.js through window.
+ *
+ * @param {object} data    Pk table contents; must contain a "cells" object
+ * @param {string} [name]  display name (falls back to data.name, then 'Custom')
+ * @returns {{name: string, warnings: string[]}} active name and normalisation warnings
+ * @throws {Error} when data has no "cells" object
+ * Side effects: as importPkTable (persists to localStorage), without a toast.
+ */
 function _importPkTableDirect(data, name) {
   if (!data || typeof data.cells !== 'object') throw new Error('Pk table data must contain a "cells" object.');
   const warnings = _applyPkTable(data, name || data.name || 'Custom', { persist: true });
@@ -838,7 +1168,16 @@ function _importPkTableDirect(data, name) {
   return { name: activePkName, warnings };
 }
 
-/** Batch hook: apply a parsed doctrine without a file picker. */
+/**
+ * Batch hook: apply a parsed doctrine without a file picker.
+ * Used by scripts/batch-sim.js (--doctrine) and scripts/e2e-check.js through window.
+ *
+ * @param {object} data    doctrine contents; must contain a "typeOrder" array
+ * @param {string} [name]  display name (falls back to data.name, then 'Custom')
+ * @returns {{name: string, warnings: string[]}} active name and normalisation warnings
+ * @throws {Error} when data has no "typeOrder" array
+ * Side effects: as importDoctrine (persists to localStorage), without a toast.
+ */
 function _importDoctrineDirect(data, name) {
   if (!data || !Array.isArray(data.typeOrder)) throw new Error('Doctrine data must contain "typeOrder" and "engage".');
   const warnings = _applyDoctrine(data, name || data.name || 'Custom', { persist: true });
@@ -853,9 +1192,16 @@ function _importDoctrineDirect(data, name) {
 /**
  * Haversine great-circle distance between two lat/lon points, in kilometres.
  * Accurate to well under 1 km for the distances involved here.
+ *
+ * @param {number} lat1  latitude of point 1, degrees
+ * @param {number} lon1  longitude of point 1, degrees
+ * @param {number} lat2  latitude of point 2, degrees
+ * @param {number} lon2  longitude of point 2, degrees
+ * @returns {number} distance in km (Earth radius 6371 km)
  */
 function haversine(lat1, lon1, lat2, lon2) {
   const R     = 6371;
+  // Degrees → radians.
   const toRad = d => d * Math.PI / 180;
   const dLat  = toRad(lat2 - lat1);
   const dLon  = toRad(lon2 - lon1);
@@ -873,6 +1219,12 @@ function haversine(lat1, lon1, lat2, lon2) {
  * A CAP moved elsewhere (positions: defId → targetId, default the live
  * positions) is placed at its new location instead of its laydown listing;
  * moved to targetId itself, it is listed at distance 0 with _movedHere.
+ *
+ * @param {string} targetId  the location being defended
+ * @param {Object<string, string>} [positions=_livePositions()]  CAP defId → targetId
+ *   for CAPs away from their laydown location
+ * @returns {object[]} annotated copies of the entries (also _restrictToThreatTypes:
+ *   the threat types in range, or null when all are in range)
  * Moved CAPs carry _movedFromName (their laydown location).
  */
 function getCrossTargetDefenses(targetId, positions = _livePositions()) {
@@ -880,6 +1232,8 @@ function getCrossTargetDefenses(targetId, positions = _livePositions()) {
   if (!target || !Array.isArray(target.location) || target.location[0] == null) return [];
   const [tlat, tlon] = target.location;
 
+  // A CAP with a position is skipped at its laydown listings and added once at
+  // its new location below.
   // Placements: every laydown listing, with a moved CAP at its new location only
   const placements = [];
   for (const other of appTargetCatalog) {
@@ -897,6 +1251,7 @@ function getCrossTargetDefenses(targetId, positions = _livePositions()) {
     if (other.id === targetId && !movedHere) continue;
     if (!Array.isArray(other.location) || other.location[0] == null) continue;
     const [olat, olon] = other.location;
+    // A CAP moved to this target itself counts as distance 0 (it is here).
     const dist = movedHere ? 0 : haversine(tlat, tlon, olat, olon);
 
     const catalog = DEFENSE_CATALOG[def.system];
@@ -930,6 +1285,7 @@ function getCrossTargetDefenses(targetId, positions = _livePositions()) {
     });
   }
 
+  // Nearest first: the card list and the minimap use this order.
   result.sort((a, b) => a._distanceKm - b._distanceKm);
   return result;
 }
@@ -942,12 +1298,21 @@ function getCrossTargetDefenses(targetId, positions = _livePositions()) {
 // in pendingCapMoves. A moved CAP covers its new location, and every other
 // location within its range under the usual cross-target rules.
 
-/** True for a deployed entry that can be moved: a patrol asset. */
+/**
+ * True for a deployed entry that can be moved: a patrol asset.
+ *
+ * @param {object} def  defense entry (may be null)
+ * @returns {boolean} true when the system's engagement model is 'patrol'
+ */
 function _isCap(def) {
   return DEFENSE_CATALOG[def?.system]?.engagement?.model === 'patrol';
 }
 
-/** The laydown's CAPs, one per id, in targets.json order. */
+/**
+ * The laydown's CAPs, one per id, in targets.json order.
+ *
+ * @returns {object[]} the first listing of each CAP entry id
+ */
 function _laydownCaps() {
   const seen = new Map();
   for (const t of appTargetCatalog) {
@@ -956,17 +1321,33 @@ function _laydownCaps() {
   return [...seen.values()];
 }
 
-/** Where the laydown lists a CAP ("Tel Nof Air Base", or several names joined). */
+/**
+ * Where the laydown lists a CAP ("Tel Nof Air Base", or several names joined).
+ *
+ * @param {string} defId  CAP entry id
+ * @returns {string} location names joined with " / " ('' when not listed)
+ */
 function _capHomeName(defId) {
   return appTargetCatalog.filter(t => (t.defenses || []).some(d => d.id === defId)).map(t => t.name).join(' / ');
 }
 
-/** The ids of the targets where the laydown lists a defense entry. */
+/**
+ * The ids of the targets where the laydown lists a defense entry.
+ *
+ * @param {string} defId  defense entry id
+ * @returns {string[]} target ids (empty when not listed)
+ */
 function _capHomeIds(defId) {
   return appTargetCatalog.filter(t => (t.defenses || []).some(d => d.id === defId)).map(t => t.id);
 }
 
-/** CAP positions for history entry k: { defId: targetId } for the CAPs not at home. */
+/**
+ * CAP positions for history entry k: { defId: targetId } for the CAPs not at home.
+ * Replays the capMoves of entries 1…k in order; a null move returns a CAP home.
+ *
+ * @param {number} k  history index (0 or less gives {})
+ * @returns {Object<string, string>} CAP defId → targetId
+ */
 function _positionsAt(k) {
   const pos = {};
   for (let i = 1; i <= k && i < simHistory.length; i++) {
@@ -978,7 +1359,11 @@ function _positionsAt(k) {
   return pos;
 }
 
-/** CAP positions for the next attack: the history at the cursor, then the pending moves. */
+/**
+ * CAP positions for the next attack: the history at the cursor, then the pending moves.
+ *
+ * @returns {Object<string, string>} CAP defId → targetId (CAPs at home are absent)
+ */
 function _livePositions() {
   const pos = _positionsAt(simHistoryCursor);
   for (const [id, at] of Object.entries(pendingCapMoves || {})) {
@@ -988,14 +1373,26 @@ function _livePositions() {
   return pos;
 }
 
-/** Number of the attack at history index k (1 for the first attack). */
+/**
+ * Number of the attack at history index k (1 for the first attack).
+ * Counts only attack entries with results; reloads do not count.
+ *
+ * @param {number} k  history index
+ * @returns {number} attacks at indexes 1…k
+ */
 function _attackNumber(k) {
   let n = 0;
   for (let i = 1; i <= k && i < simHistory.length; i++) if (simHistory[i].type === 'attack' && simHistory[i].results) n++;
   return n;
 }
 
-/** Index of the history entry where a CAP's current position (as of entry k) was set, or -1. */
+/**
+ * Index of the history entry where a CAP's current position (as of entry k) was set, or -1.
+ *
+ * @param {string} defId  CAP entry id
+ * @param {number} k      history index to search back from
+ * @returns {number} history index of the latest move at or before k, or -1
+ */
 function _moveIndexOf(defId, k) {
   for (let i = Math.min(k, simHistory.length - 1); i >= 1; i--) {
     if (simHistory[i].capMoves && defId in simHistory[i].capMoves) return i;
@@ -1003,19 +1400,39 @@ function _moveIndexOf(defId, k) {
   return -1;
 }
 
-/** The pending moves, cleared: they go on the attack being recorded. */
+/**
+ * The pending moves, cleared: they go on the attack being recorded.
+ *
+ * @returns {Object<string, string|null>|null} the pending moves, or null when none
+ * Side effect: resets pendingCapMoves to {} (the caller saves the session).
+ */
 function _takePendingCapMoves() {
   const moves = pendingCapMoves;
   pendingCapMoves = {};
   return Object.keys(moves).length ? moves : null;
 }
 
-/** A move's destination as stored: null when it is where the laydown lists the CAP. */
+/**
+ * A move's destination as stored: null when it is where the laydown lists the CAP.
+ *
+ * @param {string} defId          CAP entry id
+ * @param {string|null} at        destination targetId, or null (home)
+ * @returns {string|null} targetId, or null for home
+ */
 function _capDestination(defId, at) {
   return at != null && !_capHomeIds(defId).includes(at) ? at : null;
 }
 
-/** Put a history attack's entry for a CAP where the CAP is at that attack (at: targetId, null home). */
+/**
+ * Put a history attack's entry for a CAP where the CAP is at that attack (at: targetId, null home).
+ * Removes the CAP from snap.allDefenses and adds it again only when it reaches
+ * the attacked target from that position.
+ *
+ * @param {object}      snap   history attack snapshot (mutated)
+ * @param {string}      defId  CAP entry id
+ * @param {string|null} at     targetId where the CAP is, or null (home)
+ * Returns nothing.
+ */
 function _placeCap(snap, defId, at) {
   const entry = _attackDefenses(snap.targetId, at ? { [defId]: at } : {}).find(d => d.id === defId);
   snap.allDefenses = (snap.allDefenses || []).filter(d => d.id !== defId);
@@ -1027,6 +1444,12 @@ function _placeCap(snap, defId, at) {
  * home, or undefined to undo the move made on this attack. The shown attack
  * and every later attack whose position for the CAP changes are run again
  * with their recorded draws (_changeOverrides).
+ *
+ * @param {string} defId  CAP entry id
+ * @param {string|null|undefined} at  destination targetId, null (home) or undefined (undo)
+ * Returns nothing. Shows an error toast when the shown attack cannot be
+ * replayed; otherwise updates snap.capMoves, re-runs the history, saves it and
+ * re-renders the results and the defense panel.
  */
 function _setCapMove(defId, at) {
   const i    = _shownAttackSnapshotIndex();
@@ -1035,11 +1458,14 @@ function _setCapMove(defId, at) {
     showToast('This attack cannot be re-simulated (recorded before re-simulation was available, or under another Pk table or doctrine), so a CAP cannot be moved on it.', true);
     return;
   }
+  // Position of the CAP at every history index, before and after the change.
+  // The change is tried on the snapshot, read back, then undone until _changeOverrides runs.
   const before = simHistory.map((_, k) => _positionsAt(k)[defId] ?? null);
   const moves  = { ...(snap.capMoves || {}) };
   delete moves[defId];
   if (at !== undefined) {
     const dest = _capDestination(defId, at);
+    // Store a move only when it changes the position the CAP had before this attack.
     if (dest !== (_positionsAt(i - 1)[defId] ?? null)) moves[defId] = dest;
   }
   const old = snap.capMoves;
@@ -1047,10 +1473,12 @@ function _setCapMove(defId, at) {
   const after = simHistory.map((_, k) => _positionsAt(k)[defId] ?? null);
   snap.capMoves = old;
 
+  // Attacks where the CAP position changes must run again (forced re-run).
   const forced = new Set();
   for (let k = i; k < simHistory.length; k++) {
     if (simHistory[k].type === 'attack' && simHistory[k].results && before[k] !== after[k]) forced.add(k);
   }
+  // Nothing changes: no position differs and the stored moves are the same.
   if (!forced.size && JSON.stringify(old || {}) === JSON.stringify(moves)) return;
 
   _changeOverrides(() => {
@@ -1061,7 +1489,12 @@ function _setCapMove(defId, at) {
   if (selectedTargetId) renderDefenseLayers(selectedTargetId);
 }
 
-/** <option>s of every location, grouped by country, with selectedId chosen. */
+/**
+ * <option>s of every location, grouped by country, with selectedId chosen.
+ *
+ * @param {string|null} selectedId  targetId to preselect
+ * @returns {string} HTML of <optgroup>/<option> elements
+ */
 function _locationOptions(selectedId) {
   const byCountry = new Map();
   for (const t of appTargetCatalog) {
@@ -1077,6 +1510,9 @@ function _locationOptions(selectedId) {
  * The CAP positions strip on the shown attack's results: where each CAP is
  * for this attack and whether it engages here, with Move / Return home /
  * Undo, which re-simulate this attack and the later ones (_setCapMove).
+ *
+ * Returns nothing. Fills #results-caps (empty when the shown entry is not an
+ * attack with results, or the laydown has no CAPs) and wires its buttons.
  */
 function renderCapMoves() {
   const el = document.getElementById('results-caps');
@@ -1096,6 +1532,8 @@ function renderCapMoves() {
     const where    = at ? (getTarget(at)?.name || at) : `${_capHomeName(def.id)} (home)`;
     const m        = _moveIndexOf(def.id, i);
     const since    = m < 0 ? '' : m === i ? ' · moved on this attack' : ` · since attack ${_attackNumber(m)}`;
+    // "Return home" only when the CAP is away and this attack's move did not
+    // start from home (then "Undo this move" does the same).
     const homeBtn  = at && !(movedNow && prior[def.id] == null);
     const controls = canMove ? `
         <select class="cap-dest" data-def="${def.id}" aria-label="Move ${name} to">${_locationOptions(snap.targetId)}</select>
@@ -1115,6 +1553,7 @@ function renderCapMoves() {
       <div class="cap-moves-title">CAP positions — attack ${_attackNumber(i)}${canMove ? ' · a move re-simulates this attack and the later ones' : ' · this attack cannot be re-simulated'}</div>
       ${rows}
     </div>`;
+  // destOf(id): the location chosen in that CAP's destination select.
   const destOf = id => el.querySelector(`.cap-dest[data-def="${id}"]`).value;
   el.querySelectorAll('.btn-cap-move').forEach(b => b.addEventListener('click', () => _setCapMove(b.dataset.def, destOf(b.dataset.def))));
   el.querySelectorAll('.btn-cap-home').forEach(b => b.addEventListener('click', () => _setCapMove(b.dataset.def, null)));
@@ -1124,6 +1563,9 @@ function renderCapMoves() {
 /**
  * Where a CAP card in the left panel says the CAP is for the next attack,
  * with Move / Return home / Cancel for the next attack (_setPendingCapMove).
+ *
+ * @param {object} def  defense entry of the card
+ * @returns {string} HTML of the status line and controls, or ''
  * '' for a system that is not a CAP.
  */
 function _capCardHtml(def) {
@@ -1147,7 +1589,14 @@ function _capCardHtml(def) {
     </div>`;
 }
 
-/** Wire the controls _capCardHtml() added to a card. */
+/**
+ * Wire the controls _capCardHtml() added to a card.
+ * Move / Return home set a pending move; Cancel deletes it, saves the session
+ * and re-renders the defense panel and the minimap.
+ *
+ * @param {HTMLElement} card  defense card element (may have no CAP controls)
+ * Returns nothing.
+ */
 function _wireCapCard(card) {
   const box = card.querySelector('.cap-card-move');
   if (!box) return;
@@ -1173,6 +1622,11 @@ function _wireCapCard(card) {
  * threatType): after the nearest system before it in the default doctrine's
  * list that `list` has (first if none); if the default doctrine does not
  * list it, before the first system of a higher tier (outer layers first).
+ *
+ * @param {string[]} list        engage list of the doctrine being built
+ * @param {string}   threatType  threat type of the list
+ * @param {string}   systemId    system to insert
+ * @returns {number} insertion index in list
  */
 function _doctrineSlot(list, threatType, systemId) {
   const def = defaultDoctrineRaw?.engage?.[threatType] || [];
@@ -1184,12 +1638,19 @@ function _doctrineSlot(list, threatType, systemId) {
     }
     return 0;
   }
+  // Tier 99: a system without a tier goes last.
   const tier = DEFENSE_CATALOG[systemId]?.tier ?? 99;
   const k = list.findIndex(id => (DEFENSE_CATALOG[id]?.tier ?? 99) > tier);
   return k >= 0 ? k : list.length;
 }
 
-/** The doctrine an attack runs with: the active one plus its doctrineAdds, or null when it has none. */
+/**
+ * The doctrine an attack runs with: the active one plus its doctrineAdds, or null when it has none.
+ *
+ * @param {object} snap  history attack snapshot (reads snap.doctrineAdds)
+ * @returns {object|null} a copy of activeDoctrine with the added systems in
+ *   their slots; null means "use the active doctrine"
+ */
 function _attackDoctrine(snap) {
   const adds = Object.entries(snap?.doctrineAdds || {}).filter(([, ids]) => ids?.length);
   if (!adds.length || !activeDoctrine) return null;
@@ -1202,7 +1663,13 @@ function _attackDoctrine(snap) {
   return doctrine;
 }
 
-/** True when a system engages a threat type in the shown attack only because it was added outside the doctrine. */
+/**
+ * True when a system engages a threat type in the shown attack only because it was added outside the doctrine.
+ *
+ * @param {string} threatType  threat type
+ * @param {string} systemId    defense system id
+ * @returns {boolean}
+ */
 function _isOffDoctrine(threatType, systemId) {
   const i = _shownAttackSnapshotIndex();
   return i >= 0 && (simHistory[i].doctrineAdds?.[threatType] || []).includes(systemId);
@@ -1213,6 +1680,10 @@ function _isOffDoctrine(threatType, systemId) {
  * outside the doctrine: deployed for it (switched on, in range for that
  * type), Pk > 0 against at least one of its platforms of that type, and
  * not already used by the doctrine or added. [{ systemId, name, entries }]
+ *
+ * @param {number} i           history index of the attack
+ * @param {string} threatType  threat type of the results section
+ * @returns {{systemId: string, name: string, entries: object[]}[]} candidates by system
  */
 function _offDoctrineCandidates(i, threatType) {
   const snap = simHistory[i];
@@ -1233,6 +1704,12 @@ function _offDoctrineCandidates(i, threatType) {
  * Engage a system against threatType on the shown attack outside the
  * doctrine (on = true), or stop doing so (on = false). The attack and the
  * later ones are run again with their recorded draws (_changeOverrides).
+ *
+ * @param {string}  threatType  threat type of the results section
+ * @param {string}  systemId    defense system id
+ * @param {boolean} on          true to add the system, false to remove it
+ * Returns nothing. Updates snap.doctrineAdds and snap.allDefenses, re-runs the
+ * history and re-renders; removal also deletes the system's overrides for that type.
  */
 function _setOffDoctrine(threatType, systemId, on) {
   const i    = _shownAttackSnapshotIndex();
@@ -1263,7 +1740,15 @@ function _setOffDoctrine(threatType, systemId, on) {
   }, { rerun: true });
 }
 
-/** The "outside the doctrine" line of a threat-type section on the results, or null. */
+/**
+ * The "outside the doctrine" line of a threat-type section on the results, or null.
+ * Shows a tag with ✕ for each added system, and a select with "Engage outside
+ * doctrine" for the candidates.
+ *
+ * @param {string} threatType  threat type of the section
+ * @returns {HTMLElement|null} the wired bar, or null when there is nothing to show
+ *   (no replayable attack shown, or no added systems and no candidates)
+ */
 function _buildOffDoctrineBar(threatType) {
   const i = _shownAttackSnapshotIndex();
   const snap = i >= 0 ? simHistory[i] : null;
@@ -1292,6 +1777,11 @@ function _buildOffDoctrineBar(threatType) {
  * Move a CAP for the next attack to be simulated (the left-panel card):
  * at is a targetId or null (home). A move back to where the history leaves
  * it cancels the pending move.
+ *
+ * @param {string}      defId  CAP entry id
+ * @param {string|null} at     destination targetId, or null (home)
+ * Returns nothing. Updates pendingCapMoves, saves the session, marks the
+ * manifest as changed and re-renders the defense panel and the minimap.
  */
 function _setPendingCapMove(defId, at) {
   const dest = _capDestination(defId, at);
@@ -1307,6 +1797,10 @@ function _setPendingCapMove(defId, at) {
  * before the first layer }. Ballistic types lose the same share everywhere;
  * drones and cruise missiles lose a share set by the target (the water
  * place points) or else its country (data/attrition.json).
+ *
+ * @param {string} targetId  attacked target
+ * @returns {Object<string, number>} threat type → percent (0–100); {} without
+ *   attrition data or an unknown target
  */
 function _attritionFor(targetId) {
   const a = appAttrition;
@@ -1314,6 +1808,7 @@ function _attritionFor(targetId) {
   if (!a || !t) return {};
   const out = {};
   for (const type of a.ballistic?.types || []) out[type] = a.ballistic.pct || 0;
+  // Per-target value first (water place points), then the country value, else 0.
   const pct = a.distance?.pct_by_target?.[targetId] ?? a.distance?.pct_by_country?.[t.country] ?? 0;
   for (const type of a.distance?.types || []) out[type] = pct;
   return out;
@@ -1325,14 +1820,21 @@ function _attritionFor(targetId) {
  * are not excluded for it. Every entry carries its source location. A CAP
  * moved away (positions, default the live ones) is counted from where it
  * is now: an entry moved from elsewhere carries movedFrom.
+ *
+ * @param {string} targetId  attacked target
+ * @param {Object<string, string>} [positions=_livePositions()]  CAP positions
+ * @returns {object[]} engine-ready entries (copies); cross-target entries carry
+ *   restrictToThreatTypes, locationName and locationCountry
  */
 function _attackDefenses(targetId, positions = _livePositions()) {
   const target = getTarget(targetId);
   if (!target) return [];
   const own = (target.defenses || [])
+    // A CAP with a position is not here: getCrossTargetDefenses() adds it where it is.
     .filter(d => !d.disabled && positions[d.id] === undefined)
     .map(d => ({ ...d, locationName: target.name, locationCountry: target.country || '' }));
   const cross = getCrossTargetDefenses(targetId, positions)
+    // A CAP moved here and switched off on its card does not engage.
     .filter(d => !isCrossTargetDefenseDisabled(targetId, d) && !(d._movedHere && d.disabled))
     .map(d => ({
       id:                    d.id,
@@ -1352,10 +1854,22 @@ function _attackDefenses(targetId, positions = _livePositions()) {
 // Target helpers
 // ─────────────────────────────────────────────────────────────────────────────
 
+/**
+ * Find a target in the catalog.
+ *
+ * @param {string} id  target id
+ * @returns {object|null} the target object (live, not a copy), or null
+ */
 function getTarget(id) {
   return appTargetCatalog.find(t => t.id === id) || null;
 }
 
+/**
+ * The defense entries deployed at a target (its own laydown only).
+ *
+ * @param {string} id  target id
+ * @returns {object[]} the target's defenses array (live), or [] when unknown
+ */
 function getTargetDefenses(id) {
   const t = getTarget(id);
   return t ? (t.defenses || []) : [];
@@ -1365,6 +1879,11 @@ function getTargetDefenses(id) {
 // Rendering — Target dropdown
 // ─────────────────────────────────────────────────────────────────────────────
 
+/**
+ * Fill the "target-select" dropdown with every target, grouped by country.
+ *
+ * Returns nothing. Replaces the dropdown options and selects selectedTargetId.
+ */
 function renderTargetDropdown() {
   const sel = document.getElementById('target-select');
   sel.innerHTML = '<option value="">— Select Target —</option>';
@@ -1412,6 +1931,9 @@ const COUNTRY_ZOOM = {
  * Dark basemap tile layer for the minimap.
  * With a CARTO key: CARTO dark_all raster tiles (retina via {r}).
  * Without one:      Esri World Dark Gray Base (no key required, max zoom 16).
+ *
+ * @param {string} cartoKey  CARTO API key, or '' for the Esri layer
+ * @returns {L.TileLayer} a Leaflet tile layer (not yet added to a map)
  */
 function _buildBasemapLayer(cartoKey) {
   if (cartoKey) {
@@ -1436,6 +1958,9 @@ function _buildBasemapLayer(cartoKey) {
  * Add the basemap to the minimap. Starts with CARTO when a key is set; if
  * the first tile errors (403 — key not authorized for this origin) swaps to
  * the key-free Esri layer so the map still renders.
+ *
+ * @param {L.Map} map  the minimap
+ * Returns nothing. Adds one tile layer to the map.
  */
 function _addBasemap(map) {
   const layer = _buildBasemapLayer(CARTO_API_KEY);
@@ -1449,6 +1974,14 @@ function _addBasemap(map) {
   layer.addTo(map);
 }
 
+/**
+ * Show the selected target on the minimap, with a dashed range circle for
+ * each cross-target defense that reaches it.
+ *
+ * @param {object|null} target  target object, or null to hide the map
+ * Returns nothing. Creates the Leaflet map on the first call and reuses it
+ * after; hides #target-minimap when Leaflet is missing or the target has no location.
+ */
 function updateMinimap(target) {
   const container = document.getElementById('target-minimap');
 
@@ -1501,6 +2034,7 @@ function updateMinimap(target) {
 
   } else {
     // Subsequent selections — reuse the existing map
+    // The container may have been hidden: Leaflet must measure it again.
     _minimap.invalidateSize();
     _minimap.setView([lat, lon], zoom);
     _minimapMarker.setLatLng([lat, lon]);
@@ -1551,6 +2085,12 @@ function updateMinimap(target) {
 // Rendering — Target info panel
 // ─────────────────────────────────────────────────────────────────────────────
 
+/**
+ * Show the target info panel (country, coordinates, infrastructure) and the minimap.
+ *
+ * @param {object|null} target  target object, or null to hide the panel
+ * Returns nothing. Updates #target-info and the minimap.
+ */
 function renderTargetInfo(target) {
   const infoDiv = document.getElementById('target-info');
 
@@ -1577,6 +2117,15 @@ function renderTargetInfo(target) {
 // Rendering — Defense layers
 // ─────────────────────────────────────────────────────────────────────────────
 
+/**
+ * Render the defense panel for a target: shared patrol cards first, then the
+ * target's own systems by tier (outermost first), then cross-target systems
+ * in range (nearest first), then "CAPs elsewhere".
+ *
+ * @param {string|null} targetId  selected target, or null for the empty state
+ * Returns nothing. Replaces the contents of #defense-layers, updates the
+ * "N systems" count badge and enables or disables the add-defense button.
+ */
 function renderDefenseLayers(targetId) {
   const container  = document.getElementById('defense-layers');
   const countBadge = document.getElementById('defense-count');
@@ -1632,12 +2181,19 @@ function renderDefenseLayers(targetId) {
   if (elsewhere.length) container.appendChild(_buildCapsElsewhere(elsewhere, targetId));
 }
 
-/** "CAPs elsewhere": the CAPs that do not reach targetId, each with Move here (for the next attack). */
+/**
+ * "CAPs elsewhere": the CAPs that do not reach targetId, each with Move here (for the next attack).
+ *
+ * @param {object[]} caps      CAP entries that do not reach the target
+ * @param {string}   targetId  selected target
+ * @returns {HTMLElement} the wired box; "Move here" sets a pending CAP move
+ */
 function _buildCapsElsewhere(caps, targetId) {
   const target = getTarget(targetId);
   const box = document.createElement('div');
   box.className = 'caps-elsewhere';
   const rows = caps.map(def => {
+    // Where the CAP is now: its live position, else its first laydown location.
     const atId = _livePositions()[def.id] ?? _capHomeIds(def.id)[0];
     const at   = getTarget(atId);
     const km   = at?.location && target?.location ? Math.round(haversine(...target.location, ...at.location)) : null;
@@ -1660,10 +2216,21 @@ function _buildCapsElsewhere(caps, targetId) {
 // target they are assigned to. Battery count is not editable.
 // ─────────────────────────────────────────────────────────────────────────────
 
+/**
+ * Build the card for a shared patrol asset (CAP) at the selected target.
+ * Shows the magazine (click to edit, ↺ to reset), reserve chips, notes,
+ * capability chips and the CAP move controls.
+ *
+ * @param {object} def       the target's own listing of the patrol entry
+ * @param {string} targetId  selected target
+ * @returns {HTMLElement} the wired card. ⊘ toggles "exclude from simulation";
+ *   ✕ removes the entry from this target.
+ */
 function buildSharedDefenseCard(def, targetId) {
   const catalog    = DEFENSE_CATALOG[def.system];
   const isDisabled = !!def.disabled;
 
+  // A patrol asset's magazine is one battery load (no quantity multiplier).
   const initialMag   = catalog?.magazinePerBattery || 0;
   const simRemaining = globalMagState[def.id];
   const hasSim       = simRemaining !== undefined && initialMag > 0;
@@ -1756,6 +2323,18 @@ function buildSharedDefenseCard(def, targetId) {
 // currently-viewed target. Magazine is shared via globalMagState[def.id].
 // ─────────────────────────────────────────────────────────────────────────────
 
+/**
+ * Build the card for a defense placed at another target whose range reaches
+ * the selected one. Shows the source location and distance, the battery
+ * count (editable at the source), the magazine, reserve chips and the
+ * capability chips that are in range, with a note for the threat types
+ * out of range.
+ *
+ * @param {object} def       annotated entry from getCrossTargetDefenses()
+ * @param {string} targetId  selected target
+ * @returns {HTMLElement} the wired card. ⊘ excludes the system for this target
+ *   only; there is no remove button (remove it at its own location).
+ */
 function buildCrossTargetDefenseCard(def, targetId) {
   const catalog     = DEFENSE_CATALOG[def.system];
   const tier        = catalog?.tier ?? 0;
@@ -1796,6 +2375,8 @@ function buildCrossTargetDefenseCard(def, targetId) {
 
   let rangeNoteHtml = '';
   if (restrictedTypes) {
+    // Range-note text lists only doctrine types (effectiveAgainst), not the
+    // types that are only capable (canEngage).
     const allTypes     = catalog?.effectiveAgainst || [];
     const excluded     = allTypes.filter(t => !restrictedTypes.includes(t));
     if (excluded.length > 0) {
@@ -1882,12 +2463,23 @@ function buildCrossTargetDefenseCard(def, targetId) {
  * already carries the placement location, use the standard abbreviation
  * for the two long names so the header wraps less. The full name is always
  * in the tooltip. Returns '' when the entry has no operator.
+ *
+ * Note: no caller passes `abbreviate: true` at present, so every card shows
+ * the full name.
  */
 const OPERATOR_ABBREVIATIONS = {
   'United States':        'U.S.',
   'United Arab Emirates': 'U.A.E.'
 };
 
+/**
+ * Operator badge HTML for a defense card header (see the note above
+ * OPERATOR_ABBREVIATIONS).
+ *
+ * @param {string} operator  operator country name ('' or null for none)
+ * @param {{abbreviate?: boolean}} [opts]  abbreviate: use "U.S." / "U.A.E."
+ * @returns {string} HTML span, or '' when there is no operator
+ */
 function operatorBadgeHtml(operator, { abbreviate = false } = {}) {
   const name = (operator || '').trim();
   if (!name) return '';
@@ -1905,6 +2497,9 @@ function operatorBadgeHtml(operator, { abbreviate = false } = {}) {
  *
  * All other types pass through unchanged. Does not affect simulation logic —
  * display only.
+ *
+ * @param {string[]} types  threat types in display order
+ * @returns {string[]} types with the pairs above merged
  */
 function collapseThreatsForDisplay(types) {
   const hasSrbm  = types.includes('srbm');
@@ -1930,6 +2525,17 @@ function collapseThreatsForDisplay(types) {
   return result;
 }
 
+/**
+ * Build the card for one of the selected target's own fixed defense entries
+ * (not a patrol asset). Shows the operator, system name, battery count (click
+ * to edit), magazine (click to edit, ↺ to reset), reserve chips, notes and
+ * capability chips.
+ *
+ * @param {object} def       defense entry of the target
+ * @param {string} targetId  selected target
+ * @returns {HTMLElement} the wired card. ⊘ toggles "exclude from simulation";
+ *   ✕ removes the entry.
+ */
 function buildDefenseCard(def, targetId) {
   const catalog = DEFENSE_CATALOG[def.system];
   const tier    = catalog?.tier ?? 0;
@@ -1937,6 +2543,7 @@ function buildDefenseCard(def, targetId) {
   const label   = TIER_LABELS[tier] || 'Unknown';
 
   // Magazine display
+  // Full magazine = magazinePerBattery × batteries (in-memory quantity is in batteries).
   const initialMag   = (catalog?.magazinePerBattery || 0) * def.quantity;
   const simRemaining = getMagState()[def.id];
   const hasSim       = simRemaining !== undefined && initialMag > 0;
@@ -2036,6 +2643,12 @@ function buildDefenseCard(def, targetId) {
 // Defense system selector (for add-defense form)
 // ─────────────────────────────────────────────────────────────────────────────
 
+/**
+ * Fill the add-defense form's "defense-system-select" dropdown: presets
+ * first, then every system in DEFENSE_CATALOG by name.
+ *
+ * Returns nothing. Replaces the dropdown options.
+ */
 function populateDefenseSystemSelect() {
   const sel = document.getElementById('defense-system-select');
   sel.innerHTML = '<option value="">— Select System —</option>';
@@ -2071,6 +2684,17 @@ function populateDefenseSystemSelect() {
 // Defense CRUD
 // ─────────────────────────────────────────────────────────────────────────────
 
+/**
+ * Add a defense entry to a target (the add-defense form, one system).
+ * A patrol system always gets quantity 1 and a new, independent id.
+ *
+ * @param {string} targetId  target to add to
+ * @param {string} systemId  defense system id
+ * @param {number} quantity  in-memory quantity (batteries) for a fixed system
+ * @param {string} [notes]   free-text notes
+ * Returns nothing. Saves the catalog to localStorage, hides the results panel
+ * and re-renders the defense panel. Operator defaults to 'United States'.
+ */
 function addDefense(targetId, systemId, quantity, notes) {
   const target  = getTarget(targetId);
   if (!target) return;
@@ -2082,6 +2706,7 @@ function addDefense(targetId, systemId, quantity, notes) {
   // and chips), even when the same patrol type is already at this or another
   // location. Patrol quantity is always 1 (one four-ship).
   if (catalog?.isShared) {
+    // Id: `<targetId>_d<timestamp>` (unique within one browser session).
     target.defenses.push({ id: `${targetId}_d${Date.now()}`, system: systemId, quantity: 1, notes: notes || '', operator: 'United States' });
     saveToStorage();
   } else {
@@ -2101,6 +2726,13 @@ function addDefense(targetId, systemId, quantity, notes) {
   renderDefenseLayers(targetId);
 }
 
+/**
+ * Reset the magazines of the selected target's own entries to their starting
+ * state (button "Reset All Loadouts" in the defense panel).
+ *
+ * Returns nothing. Saves magazines, hides the results panel and re-renders
+ * the defense panel. Does nothing without a selected target.
+ */
 function resetLoadouts() {
   if (!selectedTargetId) return;
   clearMagStateForTarget(selectedTargetId);
@@ -2110,6 +2742,16 @@ function resetLoadouts() {
   renderDefenseLayers(selectedTargetId);
 }
 
+/**
+ * Restore one target's laydown to the default (defaults.json), after the user
+ * confirms in a modal.
+ *
+ * @param {string} targetId  target to reset
+ * @returns {Promise<void>}
+ * Side effects: replaces target.defenses, saves the catalog and magazines,
+ * deletes the target's per-target cache, clears the manifest and the current
+ * result, hides the results panel and re-renders. History is not changed.
+ */
 async function resetTargetToDefault(targetId) {
   if (!targetId) return;
   const target = getTarget(targetId);
@@ -2149,10 +2791,19 @@ async function resetTargetToDefault(targetId) {
   renderDefenseLayers(targetId);
 }
 
+/**
+ * Remove a defense entry from a target (✕ on a defense card).
+ *
+ * @param {string} targetId   target that lists the entry
+ * @param {string} defenseId  defense entry id
+ * Returns nothing. Saves the catalog, deletes the magazine entry (unless the
+ * id is listed elsewhere), hides the results panel and re-renders.
+ */
 function removeDefense(targetId, defenseId) {
   const target = getTarget(targetId);
   if (!target) return;
 
+  // removedDef is not used below.
   const removedDef = (target.defenses || []).find(d => d.id === defenseId);
   target.defenses  = (target.defenses || []).filter(d => d.id !== defenseId);
   saveToStorage();
@@ -2170,7 +2821,15 @@ function removeDefense(targetId, defenseId) {
 // Defense enable / disable (pre-simulation exclusion)
 // ─────────────────────────────────────────────────────────────────────────────
 
-/** Toggle a target's own defense in/out of the simulation without removing it. */
+/**
+ * Toggle a target's own defense in/out of the simulation without removing it
+ * (⊘ on an own or patrol card).
+ *
+ * @param {string} targetId  target that lists the entry
+ * @param {string} defId     defense entry id
+ * Returns nothing. Flips def.disabled, saves the catalog, hides the results
+ * panel and re-renders the defense panel.
+ */
 function toggleOwnDefenseDisabled(targetId, defId) {
   const target = getTarget(targetId);
   if (!target) return;
@@ -2187,6 +2846,8 @@ function toggleOwnDefenseDisabled(targetId, defId) {
  * Toggle whether a cross-target (coverage) defense is excluded from this
  * target's simulation. The disabled flag lives on the covered target so the
  * source target's defense entry is never mutated.
+ *
+ * (This block describes toggleCrossTargetDefenseDisabled, further below.)
  */
 /**
  * Returns true if a cross-target defense should be excluded from the simulation
@@ -2201,6 +2862,10 @@ function toggleOwnDefenseDisabled(targetId, defId) {
  *      is in the covered target's coverage_operators (targets.json; the water
  *      place points list their littoral states, e.g. Oman and the UAE at the
  *      Strait of Hormuz); disabled otherwise.
+ *
+ * @param {string} targetId  covered target
+ * @param {object} def       cross-target entry (reads id, operator, _movedHere)
+ * @returns {boolean} true when excluded
  */
 function isCrossTargetDefenseDisabled(targetId, def) {
   const target = getTarget(targetId);
@@ -2213,6 +2878,16 @@ function isCrossTargetDefenseDisabled(targetId, def) {
   return !(appCoverageOperators.get(targetId) || []).includes(op);
 }
 
+/**
+ * Toggle a cross-target defense in/out of this target's simulation (⊘ on a
+ * cross-target card). The state is stored on the covered target as an
+ * explicit enable or disable, so it overrides the operator default.
+ *
+ * @param {string} targetId  covered (selected) target
+ * @param {object} def       cross-target entry
+ * Returns nothing. Mutates the target's enabledCoverageDefIds /
+ * disabledCoverageDefIds, saves the catalog, hides the results panel and re-renders.
+ */
 function toggleCrossTargetDefenseDisabled(targetId, def) {
   const target = getTarget(targetId);
   if (!target) return;
@@ -2239,6 +2914,13 @@ function toggleCrossTargetDefenseDisabled(targetId, def) {
 // Rendering — Platform select (attack builder)
 // ─────────────────────────────────────────────────────────────────────────────
 
+/**
+ * Fill the attack builder's "platform-select" dropdown with every platform,
+ * grouped by threat type.
+ *
+ * Returns nothing. Replaces the dropdown options. A platform whose type has
+ * no group here is not listed.
+ */
 function populatePlatformSelect() {
   const sel = document.getElementById('platform-select');
   sel.innerHTML = '<option value="">— Select Platform —</option>';
@@ -2275,6 +2957,14 @@ function populatePlatformSelect() {
 // Salvo size select — updated whenever a platform is chosen
 // ─────────────────────────────────────────────────────────────────────────────
 
+/**
+ * Prepare the "attack-quantity" input for the chosen platform (change on
+ * "platform-select").
+ *
+ * @param {string|null} platformId  chosen platform, or '' / null for none
+ * Returns nothing. Sets the input to the platform's first salvo size and
+ * focuses it, or clears and disables it when no platform is chosen.
+ */
 function updateSalvoSelect(platformId) {
   const input    = document.getElementById('attack-quantity');
   const platform = platformId ? PLATFORM_CATALOG[platformId] : null;
@@ -2298,6 +2988,14 @@ function updateSalvoSelect(platformId) {
 // Attack manifest CRUD
 // ─────────────────────────────────────────────────────────────────────────────
 
+/**
+ * Add platforms to the attack manifest ("Add" in the attack builder).
+ * A platform already in the manifest gets its count increased.
+ *
+ * @param {string} platformId  platform id
+ * @param {number} count       number to add (ignored when below 1)
+ * Returns nothing. Re-renders the manifest and saves the session.
+ */
 function addPlatformToManifest(platformId, count) {
   if (!platformId || count < 1) return;
   // Merge with existing entry for same platform
@@ -2312,6 +3010,12 @@ function addPlatformToManifest(platformId, count) {
   saveSessionState();
 }
 
+/**
+ * Remove one platform from the attack manifest (✕ on a manifest row).
+ *
+ * @param {string} platformId  platform id
+ * Returns nothing. Re-renders the manifest and saves the session.
+ */
 function removePlatformFromManifest(platformId) {
   attackManifest = attackManifest.filter(e => e.platformId !== platformId);
   _manifestUnchanged = false;
@@ -2319,6 +3023,11 @@ function removePlatformFromManifest(platformId) {
   saveSessionState();
 }
 
+/**
+ * Empty the attack manifest ("Clear All" above the manifest).
+ *
+ * Returns nothing. Re-renders the manifest and saves the session.
+ */
 function clearManifest() {
   attackManifest = [];
   _manifestUnchanged = false;
@@ -2333,6 +3042,10 @@ let _openLayerEditor = null;
  * The defense entries that would engage this platform in an attack on
  * targetId, in engagement order: the attack's defenses whose system is on
  * the doctrine list for the platform's type, in range for it, with Pk > 0.
+ *
+ * @param {string} targetId    attacked target
+ * @param {string} platformId  platform of the manifest row
+ * @returns {object[]} attack defense entries (from _attackDefenses), each once
  */
 function _layersFor(targetId, platformId) {
   const type = PLATFORM_CATALOG[platformId]?.type;
@@ -2354,16 +3067,23 @@ function _layersFor(targetId, platformId) {
  * True when the manifest on screen produced the attack whose results are
  * shown (same target, platforms and counts) and that attack can be re-run.
  * Its Layers editor then edits that attack in place rather than the next run.
+ *
+ * @returns {boolean}
  */
 function _manifestIsShownAttack() {
   if (!lastSimResults || !selectedTargetId || lastSimTarget?.id !== selectedTargetId) return false;
   const i = _shownAttackSnapshotIndex();
   if (i < 0 || !simHistory[i].draws) return false;
+  // Order-free comparison of [platformId, count] pairs.
   const key = m => JSON.stringify((m || []).map(e => [e.platformId, e.count]).sort());
   return key(simHistory[i].attackManifest) === key(attackManifest);
 }
 
-/** Copy the shown attack's incoming overrides into the manifest's layer counts (they describe the same attack). */
+/**
+ * Copy the shown attack's incoming overrides into the manifest's layer counts (they describe the same attack).
+ *
+ * Returns nothing. Sets or deletes entry.layers on each attackManifest entry.
+ */
 function _syncLayersFromOverrides() {
   for (const e of attackManifest) {
     const type = PLATFORM_CATALOG[e.platformId]?.type;
@@ -2384,6 +3104,11 @@ function _syncLayersFromOverrides() {
  * its results are shown (_manifestIsShownAttack), the editor edits that
  * attack: a change is an incoming override, re-simulated in place with the
  * later history, exactly as the Incoming box on a result row.
+ *
+ * @param {object} entry  attack manifest entry ({ platformId, count, layers? })
+ * @returns {HTMLElement} the editor box. A change to an input validates the
+ *   number, stores it (entry.layers or an incoming override), saves the
+ *   session and updates the row's "Layers (n)" button.
  */
 function _buildLayerEditor(entry) {
   const box = document.createElement('div');
@@ -2417,6 +3142,7 @@ function _buildLayerEditor(entry) {
       }
       if (_manifestIsShownAttack()) {
         // Edit the shown attack (the override syncs back into entry.layers)
+        // Busy flag: renderAttackManifest() must not rebuild the open editor now.
         _layerEditorBusy = true;
         try { applyIncomingOverride(type, entry.platformId, d.id, n); }
         finally { _layerEditorBusy = false; }
@@ -2437,9 +3163,20 @@ function _buildLayerEditor(entry) {
   return box;
 }
 
-/** True while a Layers editor change is being applied (the editor keeps its focus; no manifest re-render). */
+/**
+ * True while a Layers editor change is being applied (the editor keeps its focus; no manifest re-render).
+ * Declared after _buildLayerEditor, which only reads it at event time.
+ */
 let _layerEditorBusy = false;
 
+/**
+ * Render the attack manifest list: one row per platform (sorted by threat
+ * type) with its count, ✕ remove, and a "Layers" button that opens the
+ * Layers editor under the row. Also updates the total and the Simulate and
+ * Add-to-queue buttons.
+ *
+ * Returns nothing. Replaces the contents of #attack-manifest.
+ */
 function renderAttackManifest() {
   const container     = document.getElementById('attack-manifest');
   const simBtn        = document.getElementById('btn-simulate');
@@ -2456,7 +3193,9 @@ function renderAttackManifest() {
   simBtn.disabled = !selectedTargetId;
   if (addToQueueBtn) addToQueueBtn.disabled = !selectedTargetId;
 
+  // nLayers(entry): number of layer counts set on a manifest entry.
   const nLayers = entry => Object.keys(entry.layers || {}).length;
+  // drone_jet is not in this list, so its rows sort last (99).
   const THREAT_ORDER = { mrbm: 0, srbm: 1, cruise_missile: 2, drone: 3, fpv: 4 };
   const sortedManifest = [...attackManifest].sort((a, b) => {
     const ta = PLATFORM_CATALOG[a.platformId]?.type ?? '';
@@ -2515,6 +3254,9 @@ function renderAttackManifest() {
  * Walk simulation results and record the final magazineRemaining for each
  * deployed entry. Records are in processing order, so the last write per
  * defId is the final remaining count.
+ *
+ * @param {object} results  engine result ({ byThreatType[].platforms[].engagements[] })
+ * @returns {Object<string, number>} defId → interceptors left after the attack
  */
 function extractMagazineState(results) {
   const state = {};
@@ -2525,6 +3267,9 @@ function extractMagazineState(results) {
 /**
  * Refresh the add-defense form's inline magazine note based on the currently
  * selected system and quantity.
+ *
+ * Handles "change" on "defense-system-select" and "input" on "defense-quantity".
+ * Returns nothing. Shows or hides #defense-magazine-info.
  */
 function updateDefenseMagazineInfo() {
   const systemId   = document.getElementById('defense-system-select').value;
@@ -2555,6 +3300,15 @@ function updateDefenseMagazineInfo() {
 // Inline magazine count editor
 // ─────────────────────────────────────────────────────────────────────────────
 
+/**
+ * Replace a card's magazine count with an inline number input (click on the
+ * count). Enter or blur saves; Escape cancels.
+ *
+ * @param {HTMLElement} span  the ".mag-count-editable" span (data-defense-id, data-max)
+ * Returns nothing. On a valid value (0…data-max, whole number) and after the
+ * user accepts losing later history (_confirmTruncate), sets the magazine,
+ * saves it and re-renders the defense panel. An invalid value shows a toast.
+ */
 function activateMagazineEdit(span) {
   const defId  = span.dataset.defenseId;
   const maxVal = parseInt(span.dataset.max, 10);
@@ -2605,6 +3359,7 @@ function activateMagazineEdit(span) {
     }
 
     // Guard: discard forward history if cursor is behind the tail
+    // Guard: discard forward history if cursor is behind the tail
     if (!await _confirmTruncate()) {
       input.replaceWith(span);
       return;
@@ -2622,6 +3377,15 @@ function activateMagazineEdit(span) {
  * Inline-edit the battery count on a defense card.
  * Decreasing the count caps the magazine to newQty × magazinePerBattery;
  * increasing it leaves the current magazine untouched.
+ *
+ * Enter or blur saves; Escape cancels. The input allows 1–20, but only
+ * values below 1 are rejected on save.
+ *
+ * @param {HTMLElement} span  the ".qty-count-editable" span (data-defense-id,
+ *   data-target-id: the owning target, data-system)
+ * Returns nothing. Sets def.quantity on the owning target, saves the catalog,
+ * clamps the magazine when needed, hides the results panel and re-renders.
+ * Does not ask about later history (unlike activateMagazineEdit).
  */
 function activateBatteryEdit(span) {
   const defId    = span.dataset.defenseId;
@@ -2672,6 +3436,7 @@ function activateBatteryEdit(span) {
     const catalog    = DEFENSE_CATALOG[systemId];
     const perBattery = catalog?.magazinePerBattery || 0;
     if (perBattery > 0) {
+      // Uses magazinePerBattery × val also for a shared patrol (whose chip is one battery load).
       const newMaxMag  = val * perBattery;
       const currentMag = globalMagState[defId];
       if (currentMag !== undefined && currentMag > newMaxMag) {
@@ -2693,6 +3458,21 @@ function activateBatteryEdit(span) {
 // Simulation
 // ─────────────────────────────────────────────────────────────────────────────
 
+/**
+ * Run the attack manifest against the selected target ("▶ Simulate Attack").
+ *
+ * Asks first when the same manifest was already simulated (a second attack
+ * against the magazines left) and when the history cursor is not at the end
+ * (later history is discarded). The engine draws are recorded so the attack
+ * can be replayed with overrides later.
+ *
+ * @returns {Promise<void>}
+ * Side effects: depletes globalMagState; sets lastSim* globals and
+ * manualOverrides (from the manifest's Layers counts); appends a history
+ * snapshot (taking the pending CAP moves); saves magazines, history, seed and
+ * session; re-renders the defense panel, manifest and results panel. An
+ * engine error shows a toast and changes nothing more.
+ */
 async function simulate() {
   if (!selectedTargetId || attackManifest.length === 0) return;
 
@@ -2745,6 +3525,7 @@ async function simulate() {
     _saveTargetState(selectedTargetId);
 
     // Record this attack in the simulation history
+    // simHistoryCursor is -1 only before loadData() finishes.
     if (simHistoryCursor >= 0) {
       simHistory.push(_createSnapshot({
         id:             run.id,
@@ -2802,9 +3583,17 @@ async function simulate() {
  * engagement re-fires. Each engagement's probability and magazine cost are
  * recomputed through its model from the record's per-shot pk and shots, so
  * patrol caps, laser caps and gun bursts follow the adjusted counts.
+ *
+ * @param {object} originalResults  engine result of the attack (not changed)
+ * @param {object} overrides  kill/disengage overrides (old format: { survived, disengaged })
+ * @returns {object} a new result object with adjusted engagements, totalOut and finalThreats
+ *
+ * Used only for attacks recorded without draws (see _computeDisplayResults and
+ * _snapshotShownResults); attacks with draws are replayed by the engine instead.
  */
 function computeAdjustedResults(originalResults, overrides) {
   const adjMag = {};
+  // Seed each entry's magazine from its first record (before any shot this attack).
   for (const eng of allEngagements(originalResults)) {
     if (adjMag[eng.defId] === undefined && eng.magazineAtStart !== undefined) adjMag[eng.defId] = eng.magazineAtStart;
   }
@@ -2841,10 +3630,13 @@ function computeAdjustedResults(originalResults, overrides) {
 
         const ov = platOv[eng.defId];
         if (ov !== undefined) {
+          // Forced kills: the override's survivors, never more than the threats present.
           const forcedSurvived = Math.min(ov.survived, remaining);
           const forcedKilled   = remaining - forcedSurvived;
           const result = ov.disengaged
             ? { killed: 0, survived: remaining, engaged: 0, interceptorsUsed: 0, magazineRemaining: magBefore, note: null }
+            // A disengaged layer spends nothing; otherwise interceptors are spent as if
+            // with P = 0 (all engaged), while the kill count comes from the override.
             : applyEngagement(remaining, 0, magBefore, model.shotsPerThreat(ctx), (r, n) => model.partialProbability(ctx, r, n));   // spends interceptors, kills are forced
           model.afterEngagement(ctx, result);
           adjMag[eng.defId] = result.magazineRemaining;
@@ -2905,9 +3697,21 @@ function computeAdjustedResults(originalResults, overrides) {
  * `killed` is kept when given, so the layer keeps that kill count if an
  * earlier change sends it more or fewer threats; `survived` is the count
  * at the time (overrides saved before `killed` existed use it instead).
+ *
+ * Not called by the tool's own controls (the ⚙ form edits overrides directly);
+ * scripts/e2e-check.js calls it.
+ *
+ * @param {string}  threatType  threat type of the layer
+ * @param {string}  platformId  platform of the layer
+ * @param {string}  defId       defense entry id of the layer
+ * @param {number}  survived    threats that survive the layer
+ * @param {boolean} [disengaged=false]  true: the layer does not fire
+ * @param {number|null} [killed=null]   kills to keep (ignored when disengaged)
+ * Returns nothing. Re-runs the attack and the later history (_changeOverrides).
  */
 function applyLayerOverride(threatType, platformId, defId, survived, disengaged = false, killed = null) {
   _changeOverrides(() => _editOverride(threatType, platformId, defId, prev => ({
+    // Keep an existing incoming override; a disengage drops `killed`.
     ...(prev?.incoming != null ? { incoming: prev.incoming } : {}),
     ...(killed != null && !disengaged ? { survived, killed, disengaged } : { survived, disengaged })
   })));
@@ -2917,6 +3721,14 @@ function applyLayerOverride(threatType, platformId, defId, survived, disengaged 
  * Set how many threats reach one layer (null clears it), keeping any kill
  * override on the layer. Earlier layers keep their results; the layer and
  * everything after it is run again.
+ *
+ * Called by the Incoming box on a result row and by the Layers editor.
+ *
+ * @param {string} threatType  threat type of the layer
+ * @param {string} platformId  platform of the layer
+ * @param {string} defId       defense entry id of the layer
+ * @param {number|null} incoming  threats that reach the layer, or null to clear
+ * Returns nothing. Re-runs the attack and the later history (_changeOverrides).
  */
 function applyIncomingOverride(threatType, platformId, defId, incoming) {
   _changeOverrides(() => _editOverride(threatType, platformId, defId, prev => {
@@ -2928,6 +3740,13 @@ function applyIncomingOverride(threatType, platformId, defId, incoming) {
 /**
  * Remove the override for one layer, adjust magazines, and re-render.
  * part: 'incoming' or 'kills' clears only that part; omitted clears both.
+ *
+ * @param {string} threatType  threat type of the layer
+ * @param {string} platformId  platform of the layer
+ * @param {string} defId       defense entry id of the layer
+ * @param {'incoming'|'kills'|null} [part=null]  part to clear; 'kills' clears
+ *   every result part (kills, interceptors used, disengage) and keeps incoming
+ * Returns nothing. Re-runs the attack and the later history (_changeOverrides).
  */
 function clearLayerOverride(threatType, platformId, defId, part = null) {
   _changeOverrides(() => _editOverride(threatType, platformId, defId, prev => {
@@ -2940,6 +3759,12 @@ function clearLayerOverride(threatType, platformId, defId, part = null) {
 /**
  * Replace one layer's entry in manualOverrides with fn(previous entry).
  * An empty or null result removes it (and any containers left empty).
+ *
+ * @param {string}   threatType  threat type
+ * @param {string}   platformId  platform id
+ * @param {string}   defId       defense entry id
+ * @param {function(object|null): object|null} fn  maps the old entry to the new one
+ * Returns nothing. Mutates manualOverrides (the caller re-runs and saves).
  */
 function _editOverride(threatType, platformId, defId, fn) {
   const t = manualOverrides[threatType] || (manualOverrides[threatType] = {});
@@ -2951,7 +3776,14 @@ function _editOverride(threatType, platformId, defId, fn) {
   if (Object.keys(t).length === 0) delete manualOverrides[threatType];
 }
 
-/** The parts of the shown attack's override on one layer that set its result: 'kills', 'interceptors used'. */
+/**
+ * The parts of the shown attack's override on one layer that set its result: 'kills', 'interceptors used'.
+ *
+ * @param {string} threatType  threat type
+ * @param {string} platformId  platform id
+ * @param {string} defId       defense entry id
+ * @returns {string[]} [] when there is no override, or the layer is disengaged
+ */
 function _overrideParts(threatType, platformId, defId) {
   const ov = manualOverrides?.[threatType]?.[platformId]?.[defId];
   if (!ov || ov.disengaged) return [];
@@ -2961,13 +3793,23 @@ function _overrideParts(threatType, platformId, defId) {
   ];
 }
 
-/** True when the shown attack can be run again with its recorded draws (incoming and interceptor edits need it). */
+/**
+ * True when the shown attack can be run again with its recorded draws (incoming and interceptor edits need it).
+ * Unlike _canReplay, this does not check the Pk table and doctrine hashes.
+ *
+ * @returns {boolean}
+ */
 function _shownAttackReplayable() {
   const i = _shownAttackSnapshotIndex();
   return i >= 0 && !!simHistory[i].draws;
 }
 
-/** Full magazine of a defense entry from the shown attack (0 when it has none). */
+/**
+ * Full magazine of a defense entry from the shown attack (0 when it has none).
+ *
+ * @param {string} defId  defense entry id (looked up in lastSimDefenses, then the laydown)
+ * @returns {number} interceptors in a full magazine
+ */
 function _fullMagOf(defId) {
   const def = lastSimDefenses.find(d => d.id === defId) || findDefenseEntryById(defId);
   const catalog = def ? DEFENSE_CATALOG[def.system] : null;
@@ -2975,14 +3817,27 @@ function _fullMagOf(defId) {
   return catalog.isShared ? (catalog.magazinePerBattery || 0) : (catalog.magazinePerBattery || 0) * (def.quantity || 1);
 }
 
-/** Add `delta` interceptors to a magazine map entry (absent = full), clamped to 0..full. */
+/**
+ * Add `delta` interceptors to a magazine map entry (absent = full), clamped to 0..full.
+ *
+ * @param {Object<string, number>} map  magazine map (mutated)
+ * @param {string} defId  defense entry id
+ * @param {number} delta  change in interceptors (negative to spend)
+ * @param {number} full   full magazine of the entry
+ * Returns nothing. A result at or above full deletes the key (full = no key).
+ */
 function _shiftMag(map, defId, delta, full) {
   const next = Math.max(0, Math.min(full, (defId in map ? map[defId] : full) + delta));
   if (next >= full) delete map[defId];
   else map[defId] = next;
 }
 
-/** The history snapshot that recorded the shown attack, or null. */
+/**
+ * The history snapshot that recorded the shown attack.
+ *
+ * @returns {number} index in simHistory, or -1 when there is none
+ *   (the name says index; it never returns null)
+ */
 function _shownAttackSnapshotIndex() {
   if (lastSimSnapshotId) {
     const i = simHistory.findIndex(s => s.id === lastSimSnapshotId);
@@ -3005,6 +3860,14 @@ function _shownAttackSnapshotIndex() {
  * through every later entry: later attacks are run again from their new
  * starting magazines, reloads are redone. The live magazines and reserves
  * then move to match the entry the session is at.
+ *
+ * @param {function(): void} mutate  changes manualOverrides or the snapshot (called once)
+ * @param {{forced?: Set<number>|null, rerun?: boolean}} [opts]
+ *   forced: history indexes that must re-run (their defenses changed);
+ *   rerun: run the shown attack itself again (its inputs changed)
+ * Returns nothing. Saves history, magazines and (when the cursor is at or after
+ * the attack) the catalog with the reserves; re-renders the results panel and
+ * shows a toast when later attacks were re-run or only adjusted.
  */
 function _changeOverrides(mutate, { forced = null, rerun = false } = {}) {
   if (!lastSimResults) { mutate(); return; }
@@ -3027,6 +3890,7 @@ function _changeOverrides(mutate, { forced = null, rerun = false } = {}) {
     return;
   }
 
+  // Keep the reserves the attack started with before its state changes.
   if (!snap.preReloadsState) snap.preReloadsState = { ...(snap.reloadsState || {}) };
   mutate();
   if (rerun) {
@@ -3077,7 +3941,12 @@ function _changeOverrides(mutate, { forced = null, rerun = false } = {}) {
   }
 }
 
-/** Full magazine of a defense id: the laydown entry, else the last attack that deployed it (0 = none). */
+/**
+ * Full magazine of a defense id: the laydown entry, else the last attack that deployed it (0 = none).
+ *
+ * @param {string} id  defense entry id
+ * @returns {number} interceptors in a full magazine
+ */
 function _fullOfId(id) {
   let def = findDefenseEntryById(id);
   for (let k = simHistory.length - 1; !def && k > 0; k--) def = (simHistory[k].allDefenses || []).find(d => d.id === id);
@@ -3091,6 +3960,12 @@ function _fullOfId(id) {
  * state of the entry before it to that entry's new state. Only values that
  * still equal the old state move: a value set outside the history since
  * (a manual edit, a reset) is kept. fullOf(id) is the value of a missing key.
+ *
+ * @param {Object<string, number>} target  map to update (mutated and returned)
+ * @param {Object<string, number>} oldPrev  old state of the entry before
+ * @param {Object<string, number>} newPrev  new state of the entry before
+ * @param {function(string): number} fullOf  value of a missing key for an id
+ * @returns {Object<string, number>} target
  */
 function _carry(target, oldPrev, newPrev, fullOf) {
   for (const id of new Set([...Object.keys(oldPrev), ...Object.keys(newPrev)])) {
@@ -3099,13 +3974,19 @@ function _carry(target, oldPrev, newPrev, fullOf) {
     const now  = id in newPrev ? newPrev[id] : full;
     if (was === now) continue;
     const cur = id in target ? target[id] : full;
+    // 1e-9 tolerance: fractional magazines (THAAD halves, chip fractions).
     if (Math.abs(cur - was) > 1e-9) continue;
     target[id] = now;
   }
   return target;
 }
 
-/** True when a history attack can be run again faithfully: its draws were recorded under the active Pk table and doctrine. */
+/**
+ * True when a history attack can be run again faithfully: its draws were recorded under the active Pk table and doctrine.
+ *
+ * @param {object} snap  history snapshot (may be null)
+ * @returns {boolean}
+ */
 function _canReplay(snap) {
   return !!snap?.draws && !_configDiffers(snap.engagementConfig);
 }
@@ -3114,8 +3995,16 @@ function _canReplay(snap) {
  * Run a history attack again from `startMag` with its recorded draws and the
  * given overrides. `reserveChips` are the reserves it starts with (default:
  * those it recorded); an interceptors-used override above a magazine draws on them.
+ *
+ * @param {object} snap      history attack snapshot (not changed)
+ * @param {Object<string, number>} startMag  magazines at the start (copied)
+ * @param {object|null} [overrides=null]  manual overrides to apply
+ * @param {Object<string, number>|null} [reserveChips=null]  reserve chips by defId
+ * @returns {object} engine result (runSimulation)
  */
 function _replayAttack(snap, startMag, overrides = null, reserveChips = null) {
+  // A fresh copy of the draw log; seed: snap.id gives hashed draws for batteries
+  // that have no recorded draw.
   const extra = { draws: createDrawLog({ log: JSON.parse(JSON.stringify(snap.draws || {})), seed: snap.id }) };
   if (overrides && Object.keys(overrides).length) extra.overrides = overrides;
   if (snap.attrition) extra.attrition = snap.attrition;
@@ -3125,12 +4014,24 @@ function _replayAttack(snap, startMag, overrides = null, reserveChips = null) {
   return runSimulation(snap.attackManifest, snap.allDefenses, { ...startMag }, {}, extra);
 }
 
-/** Reserve chips before a history attack (attacks recorded before they could draw on reserves: their reloadsState). */
+/**
+ * Reserve chips before a history attack (attacks recorded before they could draw on reserves: their reloadsState).
+ *
+ * @param {object} snap  history attack snapshot
+ * @returns {Object<string, number>} defId → reserve chips
+ */
 function _reservesBefore(snap) {
   return snap.preReloadsState || snap.reloadsState || {};
 }
 
-/** { defId: interceptors } held in reserve chips by the given defense entries. */
+/**
+ * { defId: interceptors } held in reserve chips by the given defense entries.
+ *
+ * @param {object[]} defs  defense entries of the attack
+ * @param {Object<string, number>} chips  defId → reserve chips
+ * @returns {Object<string, number>} defId → interceptors (4 decimals); entries
+ *   without reserve or without a magazine are absent
+ */
 function _reserveInterceptors(defs, chips) {
   const out = {};
   for (const d of defs || []) {
@@ -3141,7 +4042,14 @@ function _reserveInterceptors(defs, chips) {
   return out;
 }
 
-/** Reserve chips after an attack: `chips` less what its engagements drew from reserve (reserveUsed). */
+/**
+ * Reserve chips after an attack: `chips` less what its engagements drew from reserve (reserveUsed).
+ *
+ * @param {object[]} defs  defense entries of the attack (for the chip size)
+ * @param {Object<string, number>} chips  defId → reserve chips before the attack
+ * @param {object} results  engine result with reserveUsed on its records
+ * @returns {Object<string, number>} new map; chips rounded to 6 decimals, never below 0
+ */
 function _reservesAfter(defs, chips, results) {
   const out   = { ...chips };
   const drawn = {};
@@ -3169,13 +4077,21 @@ function _reservesAfter(defs, chips, results) {
  *   reload  Redone from its new starting magazines and reserve chips.
  *
  * Per-target result caches pointing at a changed entry are updated.
+ *
+ * @param {number} from  history index whose end state changed
+ * @param {Object<string, number>[]} oldMag  magazines after each entry, before the change
+ * @param {Object<string, number>[]} oldRes  reserves after each entry, before the change
+ * @param {Set<number>|null} [forced=null]  indexes to re-run even without a change
+ *   at their start (a CAP move)
  * @returns {{ replayed, adjusted }} attacks run again / only moved
  */
 function _propagateHistory(from, oldMag, oldRes, forced = null) {
   let replayed = 0, adjusted = 0;
+  // Do not stop early before the last forced entry.
   const lastForced = forced?.size ? Math.max(...forced) : -1;
   for (let k = from + 1; k < simHistory.length; k++) {
     const s = simHistory[k];
+    // Starting magazines: the stored ones, moved by the change to the entry before.
     const pre    = _carry({ ...s.preSimMagState }, oldMag[k - 1], simHistory[k - 1].magStateAfter, _fullOfId);
     // Reserves the entry starts from: a reload's are re-read below; an
     // attack's are those before it (it may draw on them)
@@ -3202,6 +4118,7 @@ function _propagateHistory(from, oldMag, oldRes, forced = null) {
     if (s.results && _canReplay(s)) {
       const raw     = _replayAttack(s, pre, null, resPre);
       const ov      = s.manualOverrides || {};
+      // raw: no overrides (stored as results); display: with overrides (stats, end state).
       const display = Object.keys(ov).length ? _replayAttack(s, pre, ov, resPre) : raw;
       s.results       = raw;
       s.stats         = _statsOf(display);
@@ -3230,6 +4147,7 @@ function _propagateHistory(from, oldMag, oldRes, forced = null) {
     s.preSimMagState  = pre;
     s.preReloadsState = resPre;
 
+    // Keep per-target result caches in step with the replayed entry.
     for (const st of Object.values(perTargetState)) {
       if (st.snapshotId !== s.id) continue;
       st.lastSimResults  = JSON.parse(JSON.stringify(s.results));
@@ -3243,11 +4161,15 @@ function _propagateHistory(from, oldMag, oldRes, forced = null) {
 /**
  * Overrides saved before per-platform results were keyed by type and defId
  * only. They cannot be re-applied, so they are dropped with a console note.
+ *
+ * @param {object|null} ov  overrides as saved
+ * @returns {object} ov unchanged, or {} for the old format or a non-object
  */
 function _normalizeOverrides(ov) {
   if (!ov || typeof ov !== 'object') return {};
   for (const byPlat of Object.values(ov)) {
     for (const v of Object.values(byPlat || {})) {
+      // Old format: { [type]: { [defId]: { survived } } } has `survived` one level up.
       if (v && typeof v === 'object' && 'survived' in v) {
         console.warn('[overrides] discarded overrides saved under the previous per-type format');
         return {};
@@ -3257,7 +4179,12 @@ function _normalizeOverrides(ov) {
   return ov;
 }
 
-/** Remove all overrides, adjust magazines, and re-render. */
+/**
+ * Remove all overrides, adjust magazines, and re-render ("Clear all overrides"
+ * in the override notice).
+ *
+ * Returns nothing. Re-runs the attack and the later history (_changeOverrides).
+ */
 function clearAllOverrides() {
   _changeOverrides(() => { manualOverrides = {}; });
 }
@@ -3266,6 +4193,11 @@ function clearAllOverrides() {
  * The shown attack's results with the current manualOverrides applied (the
  * original results when there are none). Pure: reads the shown attack's
  * inputs and changes no state.
+ *
+ * Exception: the fallback path for attacks without draws re-runs the engine
+ * with live random draws, which advances the PRNG.
+ *
+ * @returns {object} engine result to display (lastSimResults when there are no overrides)
  */
 function _computeDisplayResults() {
 
@@ -3313,6 +4245,7 @@ function _computeDisplayResults() {
     let baseResults = lastSimResults;
     if (Object.keys(disengagedByThreatType).length > 0) {
       baseResults = runSimulation(
+        // Note: uses the live attackManifest, not the shown attack's manifest.
         attackManifest, lastSimDefenses, { ...preSimMagState }, disengagedByThreatType
       );
     }
@@ -3331,6 +4264,11 @@ function _computeDisplayResults() {
  * changes magazines or history. Switching targets and stepping through
  * history call it; override changes go through _changeOverrides(), which
  * accounts for their effect first and passes the computed results in.
+ *
+ * @param {object|null} [displayResults=null]  results to show; null computes them
+ * Returns nothing. Updates the override notice, config notice, summary, CAP
+ * positions strip, threat-type sections, final banner and the defense panel.
+ * Does nothing when no attack is shown.
  */
 function rerenderWithOverrides(displayResults = null) {
   if (!lastSimResults) return;
@@ -3352,6 +4290,10 @@ function rerenderWithOverrides(displayResults = null) {
  * Show a notice when the displayed result was produced under a different Pk
  * table or doctrine than the one loaded now. Override re-runs always use the
  * active configuration.
+ *
+ * Reads the engagementConfig of the history entry at the cursor (not of the
+ * shown attack).
+ * Returns nothing. Shows or hides #config-notice.
  */
 function _renderConfigNotice() {
   const el = document.getElementById('config-notice');
@@ -3383,6 +4325,13 @@ function _renderConfigNotice() {
  * interceptors follow (kills × per threat, capped at the magazine).
  * Interceptors used above the loaded magazine come from reserve chips, up
  * to what the entry holds. Disengage stops the system firing.
+ *
+ * @param {HTMLElement} triggerBtn  the row's ⚙ button; its data-* attributes
+ *   carry the layer (threat, platform, def) and the numbers shown (threatsIn,
+ *   killed, used, magStart, reserveStart, usesMag, model, incomingFrom)
+ * Returns nothing. Inserts the form after the row. Apply and Disengage
+ * validate the boxes and change the override through _changeOverrides();
+ * Cancel removes the form. Enter applies; Escape cancels.
  */
 function activateOverrideEdit(triggerBtn) {
   // Close any previously open override form first
@@ -3444,6 +4393,8 @@ function activateOverrideEdit(triggerBtn) {
       showToast('Incoming must be a whole number of 0 or more.', true);
       return null;
     }
+    // Kills are checked against the threats the layer faces: the new incoming
+    // count, else what the layers before leave (incomingFrom), else the row's count.
     const faced  = incoming ?? (d.incomingFrom != null && d.incomingFrom !== '' ? Number(d.incomingFrom) : threatsIn);
     const killed = valueOf(input);
     if (killed != null && !(Number.isInteger(killed) && killed >= 0 && killed <= faced)) {
@@ -3459,6 +4410,7 @@ function activateOverrideEdit(triggerBtn) {
       showToast(`${unit} used must be a number of 0 or more, or empty.`, true);
       return null;
     }
+    // 1e-9 tolerance for fractional magazines.
     if (used != null && used > magStart + reserve + 1e-9) {
       showToast(`Only ${fmtNumber(magStart + reserve)} ${unit.toLowerCase()} are available here: ${fmtNumber(magStart)} loaded`
         + `${reserve > 0 ? ` and ${fmtNumber(reserve)} in reserve chips` : ', no reserve chips'}.`, true);
@@ -3489,6 +4441,7 @@ function activateOverrideEdit(triggerBtn) {
       // The result boxes are applied together, as shown
       if (v.killChanged || v.usedChanged) {
         delete next.killed; delete next.survived; delete next.used;
+        // `survived` is kept next to `killed` for older code paths (computeAdjustedResults).
         if (v.killed != null) { next.killed = v.killed; next.survived = v.faced - v.killed; }
         if (v.used   != null) next.used = v.used;
       }
@@ -3520,6 +4473,9 @@ function activateOverrideEdit(triggerBtn) {
  * Interceptors an entry holds in reserve chips when it engages: from the
  * engagement record, else (results recorded without it) from the shown
  * attack's starting reserves.
+ *
+ * @param {DOMStringMap} data  the ⚙ button's dataset (reserveStart, def)
+ * @returns {number} interceptors in reserve (0 when unknown)
  */
 function _reserveAtEngagement(data) {
   if (data.reserveStart != null && data.reserveStart !== '') return Number(data.reserveStart);
@@ -3533,6 +4489,14 @@ function _reserveAtEngagement(data) {
 // Rendering — Simulation results
 // ─────────────────────────────────────────────────────────────────────────────
 
+/**
+ * Render a fresh result (no overrides) in the results panel.
+ *
+ * @param {object} results  engine result
+ * @param {object} target   attacked target
+ * Returns nothing. Updates the summary, CAP positions strip, threat-type
+ * sections and final banner; hides the config notice.
+ */
 function renderSimulationResults(results, target) {
   renderResultsSummary(results, target);
   renderCapMoves();
@@ -3542,6 +4506,15 @@ function renderSimulationResults(results, target) {
   document.getElementById('config-notice')?.classList.add('hidden');
 }
 
+/**
+ * Render the results summary: target, launched / arriving counts, threat-type
+ * chips, the organic attrition table (when any platform lost some) and the
+ * number of systems engaged.
+ *
+ * @param {object} results  engine result (the original, without overrides)
+ * @param {object} target   attacked target
+ * Returns nothing. Replaces the contents of #results-summary.
+ */
 function renderResultsSummary(results, target) {
   const el = document.getElementById('results-summary');
 
@@ -3590,6 +4563,12 @@ function renderResultsSummary(results, target) {
   `;
 }
 
+/**
+ * Render one section per threat type in the results panel.
+ *
+ * @param {object[]} byThreatType  result groups (results.byThreatType)
+ * Returns nothing. Replaces the contents of #results-layers.
+ */
 function renderResultsLayers(byThreatType) {
   const container = document.getElementById('results-layers');
   container.innerHTML = '';
@@ -3604,6 +4583,15 @@ function renderResultsLayers(byThreatType) {
   }
 }
 
+/**
+ * Build the results section of one threat type: header with counts, the
+ * outside-doctrine bar, one block per platform with its engagement rows, and
+ * a footer with the penetration count.
+ *
+ * @param {object} group  one byThreatType entry ({ threatType, initialCount,
+ *   finalCount, platforms[], addedCount, attrition fields })
+ * @returns {HTMLElement} the section element
+ */
 function buildThreatTypeSection(group) {
   const { threatType, initialCount, finalCount, platforms = [] } = group;
   const icon  = THREAT_TYPE_ICONS[threatType]  || '';
@@ -3670,6 +4658,15 @@ function buildThreatTypeSection(group) {
 // Returns an HTML string describing what happened in a single engagement.
 // ─────────────────────────────────────────────────────────────────────────────
 
+/**
+ * Build the prose for an engagement row's "Details" block: incoming note,
+ * Pk sentence (by engagement model), kill sentence and interceptor sentence.
+ * A manual override gets its own wording.
+ *
+ * @param {object} eng         engagement record
+ * @param {string} threatType  threat type of the record
+ * @returns {string} HTML (contains <strong> tags; values are not escaped)
+ */
 function buildEngagementProse(eng, threatType) {
   const PROSE_LABELS = {
     mrbm:           'medium-range ballistic missile',
@@ -3763,33 +4760,74 @@ function buildEngagementProse(eng, threatType) {
   return `${incomingNote}${pkSentence} ${killSentence} ${intSentence}`;
 }
 
-/** Format a possibly-fractional count for display (1.5 → "1.5", 24 → "24"). */
-/** Threats a type or platform block faced: launched, less organic attrition, plus any added at layers. */
+// (The fmtNumber() doc comment is further below, above that function.)
+/**
+ * Threats a type or platform block faced: launched, less organic attrition, plus any added at layers.
+ *
+ * @param {object} block  byThreatType group or platform entry
+ * @returns {number}
+ */
 function _inboundOf(block) {
   return block.initialCount - (block.attritionLost || 0) + (block.addedCount || 0);
 }
 
-/** Threats that reached the first layer: launched less organic attrition. */
+/**
+ * Threats that reached the first layer: launched less organic attrition.
+ *
+ * @param {object} block  byThreatType group or platform entry
+ * @returns {number}
+ */
 function _arrivedOf(block) {
   return block.initialCount - (block.attritionLost || 0);
 }
 
-/** "250 launched · 238 arrive (5% attrition)" — or "250 inbound" when none was lost. */
+/**
+ * "250 launched · 238 arrive (5% attrition)" — or "250 inbound" when none was lost.
+ *
+ * @param {object} block  byThreatType group or platform entry
+ * @returns {string}
+ */
 function _launchNote(block) {
   if (!block.attritionLost) return `${block.initialCount} inbound`;
   return `${block.initialCount} launched · ${_arrivedOf(block)} arrive (${block.attritionPct}% attrition)`;
 }
 
-/** " (+5 at layers)" / " (−3 at layers)" when an incoming override changed the count, else "". */
+/**
+ * " (+5 at layers)" / " (−3 at layers)" when an incoming override changed the count, else "".
+ *
+ * @param {number} added  addedCount (may be undefined or 0)
+ * @returns {string}
+ */
 function _addedNote(added) {
   if (!added) return '';
   return ` (${added > 0 ? '+' : '−'}${Math.abs(added)} at layers)`;
 }
 
+/**
+ * Format a possibly-fractional count for display (1.5 → "1.5", 24 → "24").
+ *
+ * @param {number} n  count
+ * @returns {string} integers as is; other values rounded to 2 decimals
+ */
 function fmtNumber(n) {
   return Number.isInteger(n) ? String(n) : (Math.round(n * 100) / 100).toString();
 }
 
+/**
+ * Build one engagement row of the results: system, batteries, location,
+ * tags (outside doctrine, override, incoming), killed / in, Pk, interceptors
+ * used, reserve and shortfall notes, the ⚙ override button and a "Details"
+ * block with prose.
+ *
+ * Special rows: "Cannot engage" (Pk 0), "Magazine exhausted" and
+ * "Disengaged (manual)".
+ *
+ * @param {object} eng  engagement record
+ * @param {string} [threatType='']  threat type; '' hides the ⚙ button
+ * @param {string} [platformId='']  platform of the record
+ * @returns {HTMLElement} the wired row. ✕ on a badge clears that override
+ *   part; ⚙ opens the override form (activateOverrideEdit).
+ */
 function buildEngagementRow(eng, threatType = '', platformId = '') {
   const row = document.createElement('div');
 
@@ -3814,6 +4852,7 @@ function buildEngagementRow(eng, threatType = '', platformId = '') {
          data-uses-mag="${usesMag ? 1 : 0}" data-model="${eng.model || ''}"
          title="Override this layer's result">⚙</button>`
     : '';
+  // Wire the ✕ and ⚙ buttons of the row; returns the row.
   const wireClears = () => {
     row.querySelectorAll('.btn-clear-override').forEach(btn => btn.addEventListener('click', e => {
       e.stopPropagation();
@@ -3935,6 +4974,13 @@ function buildEngagementRow(eng, threatType = '', platformId = '') {
   return row;
 }
 
+/**
+ * Render the final banner: how many platforms penetrate of those faced
+ * (launched − attrition ± incoming changes), with chips per threat type.
+ *
+ * @param {object} results  results to display (with overrides applied)
+ * Returns nothing. Replaces the contents of #results-final.
+ */
 function renderResultsFinal(results) {
   const el = document.getElementById('results-final');
 
@@ -3973,7 +5019,12 @@ function renderResultsFinal(results) {
 // Per-target state helpers
 // ─────────────────────────────────────────────────────────────────────────────
 
-/** Persist the current simulation globals into perTargetState[targetId]. */
+/**
+ * Persist the current simulation globals into perTargetState[targetId].
+ *
+ * @param {string|null} targetId  target to save under (nothing happens for null)
+ * Returns nothing. Stores deep copies, then saves the session to localStorage.
+ */
 function _saveTargetState(targetId) {
   if (!targetId) return;
   perTargetState[targetId] = {
@@ -3992,6 +5043,11 @@ function _saveTargetState(targetId) {
 /**
  * Load saved state for targetId into the live globals.
  * If the target has never been visited, all globals are reset to empty defaults.
+ *
+ * @param {string|null} targetId  target to load
+ * Returns nothing. Sets attackManifest, lastSim*, preSimMagState,
+ * manualOverrides (old-format overrides dropped), _manifestUnchanged and
+ * lastSimSnapshotId. Does not re-render.
  */
 function _loadTargetState(targetId) {
   const s = targetId ? perTargetState[targetId] : null;
@@ -4023,12 +5079,19 @@ function _loadTargetState(targetId) {
 /**
  * Create a deep-cloned snapshot object. All mutable inputs are defensively
  * copied so later mutations to globalMagState etc. don't affect the record.
+ *
+ * (This block describes _createSnapshot, further below in this file.)
  */
 // ─────────────────────────────────────────────────────────────────────────────
 // Reload state helpers
 // ─────────────────────────────────────────────────────────────────────────────
 
-/** Capture { defId: reloads } for every defense entry across all targets. */
+/**
+ * Capture { defId: reloads } for every defense entry across all targets.
+ *
+ * @returns {Object<string, number>} defId → reserve chips (entries without
+ *   `reloads` are absent)
+ */
 function _captureReloadsState() {
   const state = {};
   for (const target of appTargetCatalog) {
@@ -4039,7 +5102,13 @@ function _captureReloadsState() {
   return state;
 }
 
-/** Write a previously-captured reloads state back onto the live defense entries. */
+/**
+ * Write a previously-captured reloads state back onto the live defense entries.
+ *
+ * @param {Object<string, number>|null} reloadsState  defId → reserve chips
+ * Returns nothing. Mutates def.reloads in appTargetCatalog; ids absent from
+ * the state keep their value. Does not save to localStorage.
+ */
 function _restoreReloadsState(reloadsState) {
   if (!reloadsState) return;
   for (const target of appTargetCatalog) {
@@ -4049,7 +5118,12 @@ function _restoreReloadsState(reloadsState) {
   }
 }
 
-/** Format a (potentially fractional) reserve-chip count for display: 1.0→"1", 0.5→"0.5". */
+/**
+ * Format a (potentially fractional) reserve-chip count for display: 1.0→"1", 0.5→"0.5".
+ *
+ * @param {number} n  reserve chips
+ * @returns {string} rounded to 2 decimals, without trailing zeros
+ */
 function fmtReloads(n) {
   return parseFloat(n.toFixed(2)).toString();
 }
@@ -4063,6 +5137,12 @@ function fmtReloads(n) {
  * and, on approval, truncate everything ahead of the cursor.
  * Returns true if the caller may proceed, false if the user cancelled.
  * Returns true immediately when no forward states exist.
+ *
+ * Called before an action that changes state outside the history: simulate,
+ * reload, a magazine edit, a loadout reset, an import.
+ *
+ * @returns {Promise<boolean>} true to proceed
+ * Side effect on approval: cuts simHistory after the cursor and saves it.
  */
 async function _confirmTruncate() {
   if (simHistoryCursor < 0 || simHistoryCursor >= simHistory.length - 1) return true;
@@ -4082,6 +5162,32 @@ async function _confirmTruncate() {
   return !!proceed;
 }
 
+/**
+ * Create one history entry (snapshot). See the orphan comment above the
+ * "Reload state helpers" banner: every mutable input is deep-copied, so
+ * later changes to globalMagState and the other globals do not change it.
+ *
+ * @param {object}  p
+ * @param {string}  [p.id]            entry id (default: a new one)
+ * @param {boolean} [p.isInitial]     true for the "Initial State" entry
+ * @param {string}  [p.type]          'initial' | 'attack' | 'reload' (default from isInitial)
+ * @param {string}  p.label           text for the history dialog
+ * @param {string}  [p.targetId]      attacked target
+ * @param {string}  [p.targetName]    attacked target name
+ * @param {object}  p.magStateBefore  magazines before (stored as preSimMagState)
+ * @param {object}  p.magStateAfter   magazines after
+ * @param {object}  p.reloadsState    reserve chips after
+ * @param {object|null} p.results     engine result without overrides
+ * @param {object}  [p.shown]         result with overrides (for the stats)
+ * @param {object[]} p.allDefenses    defense entries the attack ran against
+ * @param {object}  p.manualOverrides overrides of the attack
+ * @param {object[]} p.attackManifest manifest of the attack
+ * @param {object}  [p.draws]         recorded random draws
+ * @param {object}  [p.attrition]     organic attrition rates used
+ * @param {object}  [p.capMoves]      CAP moves made on this attack
+ * @returns {object} the snapshot (also records the active Pk table / doctrine
+ *   reference; an attack also gets preReloadsState)
+ */
 function _createSnapshot({ id, isInitial, type, label, targetId, targetName,
                             magStateBefore, magStateAfter, reloadsState,
                             results, shown, allDefenses, manualOverrides, attackManifest, draws, attrition, capMoves }) {
@@ -4116,11 +5222,22 @@ function _createSnapshot({ id, isInitial, type, label, targetId, targetName,
   return snap;
 }
 
+/**
+ * A new history entry id: `snap_<timestamp>_<history length>`.
+ * The id is also the seed for hashed draws in replays.
+ *
+ * @returns {string}
+ */
 function _newSnapshotId() {
   return `snap_${Date.now()}_${simHistory.length}`;
 }
 
-/** History-entry totals of a result: launched (manifest), out, added at layers, lost to attrition. */
+/**
+ * History-entry totals of a result: launched (manifest), out, added at layers, lost to attrition.
+ *
+ * @param {object} r  engine result
+ * @returns {{totalIn: number, totalOut: number, totalAdded: number, totalAttrited: number}}
+ */
 function _statsOf(r) {
   return { totalIn: r.totalIn, totalOut: r.totalOut, totalAdded: r.totalAdded || 0, totalAttrited: r.totalAttrited || 0 };
 }
@@ -4130,12 +5247,18 @@ function _statsOf(r) {
  * set in advance on its manifest (entry.layers: { defId: incoming }), if any,
  * as incoming overrides with the same draws.
  * attrition is the organic attrition for the target (_attritionFor).
+ * @param {object[]} manifest  attack manifest ({ platformId, count, layers? })
+ * @param {object[]} defenses  defense entries (_attackDefenses)
+ * @param {Object<string, number>} startMag  magazines at the start (read only;
+ *   a missing key means full)
+ * @param {Object<string, number>} [attrition={}]  organic attrition rates
  * @returns {{ id, draws, results, display, overrides, attrition }} id is the
  *          history entry id to use (its seed for replays); results have no
  *          overrides, display has the pre-set ones
  */
 function _runNewAttack(manifest, defenses, startMag, attrition = {}) {
   const id      = _newSnapshotId();
+  // fresh: new draws come from Math.random (prng.js may seed it).
   const draws   = createDrawLog({ fresh: () => Math.random() });
   const reserves = _reserveInterceptors(defenses, _captureReloadsState());
   const results = runSimulation(manifest, defenses, startMag, {}, { draws, attrition, reserves });
@@ -4147,7 +5270,13 @@ function _runNewAttack(manifest, defenses, startMag, attrition = {}) {
   return { id, draws: draws.log, results, display, overrides, attrition };
 }
 
-/** Incoming overrides from a manifest's pre-set layer counts. */
+/**
+ * Incoming overrides from a manifest's pre-set layer counts.
+ *
+ * @param {object[]} manifest  attack manifest
+ * @returns {object} overrides { type: { platformId: { defId: { incoming } } } };
+ *   counts that are not whole numbers ≥ 0 are skipped
+ */
 function _presetOverrides(manifest) {
   const ov = {};
   for (const e of manifest || []) {
@@ -4162,7 +5291,13 @@ function _presetOverrides(manifest) {
   return ov;
 }
 
-/** Build a human-readable label for a simulation history entry. */
+/**
+ * Build a human-readable label for a simulation history entry.
+ *
+ * @param {object[]} manifest  attack manifest
+ * @param {object}   target    attacked target
+ * @returns {string} e.g. "20× Shahed-136, 4× Fateh-110 → Al Udeid"
+ */
 function _buildHistoryLabel(manifest, target) {
   const parts = manifest.map(p => {
     const cat = PLATFORM_CATALOG[p.platformId];
@@ -4175,6 +5310,14 @@ function _buildHistoryLabel(manifest, target) {
  * Navigate the history cursor to the given index, restoring all simulation
  * state (magazine, results, manifest, overrides) and re-rendering the UI.
  * Does NOT truncate — that only happens when a new simulation fires.
+ *
+ * Clicking an entry in the History dialog calls it.
+ *
+ * @param {number} index  history index
+ * Returns nothing. Replaces globalMagState and the reserves (saved to
+ * localStorage), the lastSim* globals, overrides and manifest; selects the
+ * snapshot's target (not for a reload); re-renders and shows a toast.
+ * Choosing the entry already shown only closes the dialog.
  */
 function navigateToSnapshot(index) {
   if (index < 0 || index >= simHistory.length) return;
@@ -4230,18 +5373,36 @@ function navigateToSnapshot(index) {
   renderHistoryDialogBody();
   showToast(snap.isInitial ? 'Restored to initial state'
           : snap.type === 'reload' ? 'Restored to post-reload state'
+          // Note: "Attack #n" uses the history index, which also counts reloads.
           : `Viewing Attack #${index}`);
 }
 
+/**
+ * Open the History dialog ("History" header button).
+ *
+ * Returns nothing. Renders the entries and shows #history-dialog.
+ */
 function openHistoryDialog() {
   renderHistoryDialogBody();
   document.getElementById('history-dialog').classList.remove('hidden');
 }
 
+/**
+ * Close the History dialog (✕ button or a click on the backdrop; Escape does not close it).
+ *
+ * Returns nothing. Hides #history-dialog.
+ */
 function closeHistoryDialog() {
   document.getElementById('history-dialog').classList.add('hidden');
 }
 
+/**
+ * Render the History dialog entries, newest first: Initial State, attacks
+ * (with killed / leaked counts) and reloads. The current entry is marked
+ * "VIEWING"; any other entry is clickable (navigateToSnapshot).
+ *
+ * Returns nothing. Replaces the contents of #history-dialog-body.
+ */
 function renderHistoryDialogBody() {
   const body = document.getElementById('history-dialog-body');
   if (!body) return;
@@ -4261,6 +5422,7 @@ function renderHistoryDialogBody() {
 
     let statsHtml = '';
     if (snap.stats) {
+      // Killed = launched − attrition ± incoming changes − leaked.
       const killed = snap.stats.totalIn - (snap.stats.totalAttrited || 0) + (snap.stats.totalAdded || 0) - snap.stats.totalOut;
       statsHtml = `<div class="history-entry-stats">${killed} killed · ${snap.stats.totalOut} leaked</div>`;
     }
@@ -4314,6 +5476,11 @@ function renderHistoryDialogBody() {
  * Entry point.  Builds the print document, injects it into #print-root,
  * adds the `is-printing` body class so @media print CSS hides the main UI,
  * then calls window.print().  The afterprint event cleans up.
+ *
+ * Handles the "Export PDF" header button. The user saves the PDF from the
+ * browser's print dialog.
+ *
+ * Returns nothing. Shows an error toast when there are no attacks.
  */
 function exportHistoryPDF() {
   const attacks = simHistory.slice(1).filter(s => s.type !== 'reload');
@@ -4334,7 +5501,13 @@ function exportHistoryPDF() {
   window.print();
 }
 
-/** Assemble the full print-document HTML from simHistory. */
+/**
+ * Assemble the full print-document HTML from simHistory.
+ * Sections: header (laydown and attack names from the header badges), one
+ * section per attack, final magazines, chip changes and Red losses.
+ *
+ * @returns {string} HTML for #print-root
+ */
 function _buildPrintDocument() {
   const attacks = simHistory.slice(1).filter(s => s.type !== 'reload');
   const uniqueTargets = new Set(attacks.map(s => s.targetId).filter(Boolean)).size;
@@ -4373,8 +5546,14 @@ function _buildPrintDocument() {
   return html;
 }
 
-/** Build one attack section (header + engagements + magazine changes). */
-/** A history attack's results as shown: with its manual overrides applied. */
+// (The _buildAttackSection() doc comment is below, above that function.)
+/**
+ * A history attack's results as shown: with its manual overrides applied.
+ *
+ * @param {object} snap  history attack snapshot
+ * @returns {object|null} replayed result (with draws), re-walked result
+ *   (older attacks), or snap.results when there are no overrides
+ */
 function _snapshotShownResults(snap) {
   const ov = snap.manualOverrides || {};
   if (!snap.results || Object.keys(ov).length === 0) return snap.results;
@@ -4382,6 +5561,13 @@ function _snapshotShownResults(snap) {
   return computeAdjustedResults(snap.results, ov);
 }
 
+/**
+ * Build one attack section (header + engagements + magazine changes).
+ *
+ * @param {object} snap   history attack snapshot
+ * @param {number} index  attack number in the report (1-based, reloads skipped)
+ * @returns {string} HTML ('' for an entry without results)
+ */
 function _buildAttackSection(snap, index) {
   if (!snap.results) return '';
   const results = _snapshotShownResults(snap);
@@ -4520,14 +5706,24 @@ function _buildAttackSection(snap, index) {
   `;
 }
 
-/** "Engaged outside the doctrine on this attack: Aegis SM-6 (Drone)" for the report, or ''. */
+/**
+ * "Engaged outside the doctrine on this attack: Aegis SM-6 against Drone" for the report, or ''.
+ *
+ * @param {object} snap  history attack snapshot (reads doctrineAdds)
+ * @returns {string} HTML line, or ''
+ */
 function _offDoctrineNote(snap) {
   const parts = Object.entries(snap.doctrineAdds || {}).flatMap(([type, ids]) =>
     ids.map(id => `${DEFENSE_CATALOG[id]?.name || id} against ${THREAT_TYPE_LABELS[type] || type}`));
   return parts.length ? `<div class="pr-cap-moves">Engaged outside the doctrine on this attack: ${parts.join('; ')}</div>` : '';
 }
 
-/** "CAP moves from this attack on: F-15I Patrol → Amman" for the report, or ''. */
+/**
+ * "CAP moves from this attack on: F-15I Patrol → Amman" for the report, or ''.
+ *
+ * @param {object} snap  history attack snapshot (reads capMoves)
+ * @returns {string} HTML line, or ''
+ */
 function _capMovesNote(snap) {
   const moves = Object.entries(snap.capMoves || {});
   if (!moves.length) return '';
@@ -4539,7 +5735,14 @@ function _capMovesNote(snap) {
   return `<div class="pr-cap-moves">CAP moves from this attack on: ${parts.join('; ')}</div>`;
 }
 
-/** Build the interceptor expenditure table for one attack. */
+/**
+ * Build the interceptor expenditure table for one attack.
+ * Compares the magazines before and after the attack; interceptors drawn
+ * from reserve chips are not in this table (see the Chip Changes section).
+ *
+ * @param {object} snap  history attack snapshot
+ * @returns {string} HTML table, or a "No interceptors expended" line
+ */
 function _buildMagChangesSection(snap) {
   const prevMag  = snap.preSimMagState;
   const afterMag = snap.magStateAfter;
@@ -4583,7 +5786,12 @@ function _buildMagChangesSection(snap) {
   `;
 }
 
-/** Build the final magazine state summary (all expended systems across all targets). */
+/**
+ * Build the final magazine state summary (all expended systems across all targets).
+ * Uses the last history entry (not the cursor) and the current laydown.
+ *
+ * @returns {string} HTML section ('' when the history has only the initial state)
+ */
 function _buildFinalMagSection() {
   if (simHistory.length <= 1) return '';
 
@@ -4638,18 +5846,34 @@ function _buildFinalMagSection() {
 // End-of-report summaries — what to take off the game board
 // ─────────────────────────────────────────────────────────────────────────────
 
-/** Escape text from laydown and catalog files for the print HTML. */
+/**
+ * Escape text from laydown and catalog files for the print HTML.
+ *
+ * @param {*} s  value (null/undefined → '')
+ * @returns {string} text with & < > " replaced by HTML entities
+ */
 function _printEsc(s) {
   return String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
 }
 
-/** Short system label: the trailing upper-case abbreviation ("… (THAAD)" → "THAAD"), else the name. */
+/**
+ * Short system label: the trailing upper-case abbreviation ("… (THAAD)" → "THAAD"), else the name.
+ *
+ * @param {object} catalog  DEFENSE_CATALOG entry
+ * @returns {string}
+ */
 function _printSystemLabel(catalog) {
+  // Regex: "(" + 2–12 characters (capital first; capitals, digits, "/", "-") + ")" at the end.
   const m = /\(([A-Z][A-Z0-9/-]{1,11})\)\s*$/.exec(catalog?.name || '');
   return m ? m[1] : (catalog?.name || '');
 }
 
-/** "-1 chip", "-0.5 chips", "-2.33 chips" (at most two decimals). */
+/**
+ * "-1 chip", "-0.5 chips", "-2.33 chips" (at most two decimals).
+ *
+ * @param {number} n  chips lost (positive)
+ * @returns {string}
+ */
 function _fmtChips(n) {
   const r = Math.round(n * 100) / 100;
   return `-${r} chip${r === 1 ? '' : 's'}`;
@@ -4657,6 +5881,12 @@ function _fmtChips(n) {
 
 /** Water place points (Persian Gulf, Strait of Hormuz, Gulf of Oman, Red Sea, Mediterranean Sea) group as "Maritime", last. */
 const PRINT_MARITIME_HEADING = 'Maritime';
+/**
+ * True for a water place point (target id ends with "_place_point").
+ *
+ * @param {string} targetId  target id
+ * @returns {boolean}
+ */
 function _printIsWaterPoint(targetId) { return /_place_point$/.test(targetId || ''); }
 
 /**
@@ -4680,6 +5910,9 @@ function _printIsWaterPoint(targetId) { return /_place_point$/.test(targetId || 
  * "United States: Patriot: -300 (150/450)". Inventory is loaded interceptors
  * plus reserve chips × chip size, over every entry of that type and group,
  * at the initial state and after the last history entry.
+ *
+ * @param {object[]} attacks  history attack snapshots in the report
+ * @returns {string} HTML section "Chip Changes — Blue"
  */
 function _buildChipChangesSection(attacks) {
   // Home target of every entry in the current laydown (first listing wins).
@@ -4727,6 +5960,7 @@ function _buildChipChangesSection(attacks) {
   } else {
     body += _buildInterceptorTotals(byDef);
     // country → location → entries, in targets.json order; Maritime last
+    // Rank: Maritime adds 1e6 (last); a location not in the catalog ranks 5e5.
     const rank = r => (r.country === PRINT_MARITIME_HEADING ? 1e6 : 0) + (r.home ? orderOf.get(r.home.id) ?? 5e5 : 5e5);
     const recs = [...byDef.values()].sort((a, b) => rank(a) - rank(b));
     const countries = new Map();
@@ -4764,6 +5998,12 @@ function _buildChipChangesSection(attacks) {
 
 /** Operator groups for the Blue totals, in print order. */
 const PRINT_OPERATOR_GROUPS = ['United States', 'Israel', 'Ally/Partner'];
+/**
+ * Operator group of an entry for the Blue totals.
+ *
+ * @param {string} operator  operator country ("US", "U.S.", "USA" also match)
+ * @returns {string} 'United States', 'Israel' or 'Ally/Partner'
+ */
 function _printOperatorGroup(operator) {
   const o = String(operator || '').trim().toLowerCase().replace(/\./g, '');
   if (o === 'united states' || o === 'us' || o === 'usa') return 'United States';
@@ -4771,7 +6011,14 @@ function _printOperatorGroup(operator) {
   return 'Ally/Partner';
 }
 
-/** Interceptors an entry holds in a snapshot: loaded plus reserve chips × chip size. */
+/**
+ * Interceptors an entry holds in a snapshot: loaded plus reserve chips × chip size.
+ *
+ * @param {object} def   defense entry
+ * @param {object} snap  history snapshot (initial or last)
+ * @returns {number} interceptors; reserve falls back to def.reloads when the
+ *   snapshot has no value for the entry
+ */
 function _printInventory(def, snap) {
   const catalog = DEFENSE_CATALOG[def.system];
   const maxMag  = (catalog?.magazinePerBattery || 0) * (def.quantity || 1);
@@ -4784,9 +6031,13 @@ function _printInventory(def, snap) {
 /**
  * Totals block of the Blue summary: one line per system type and operator
  * group with losses. byDef is the per-entry map of _buildChipChangesSection.
+ *
+ * @param {Map<string, object>} byDef  def.id → { def, catalog, used, … }
+ * @returns {string} HTML block "Totals by Interceptor and Operator"
  */
 function _buildInterceptorTotals(byDef) {
   const sysOrder = new Map(appDefenseSystems.map((s, i) => [s.id, i]));
+  // keyOf(def): totals key "operator group|system id".
   const keyOf    = def => `${_printOperatorGroup(def.operator)}|${def.system}`;
   const totals   = new Map();   // key → { group, system, label, used, start, end }
   for (const r of byDef.values()) {
@@ -4851,6 +6102,9 @@ const PRINT_RED_CLASS_LABELS = {
  * spent, so the loss for a platform is the sum of its salvo sizes across all
  * attacks. A totals block by class (MRBMs, SRBMs, …) comes first, then the
  * platforms grouped by threat type; platforms keep first-launch order.
+ *
+ * @param {object[]} attacks  history attack snapshots in the report
+ * @returns {string} HTML section with Red losses
  */
 function _buildRedLossesSection(attacks) {
   const byType = new Map();   // type → Map(platformId → count)
@@ -4915,12 +6169,17 @@ function _buildRedLossesSection(attacks) {
  * edited to a non-whole number of systems is rounded to whole systems, with
  * the same ammunition; each such entry is listed in `warnings`.
  *
+ *
+ * The file name field: the laydown badge name + " — state after N attacks"
+ * (N counts attacks up to the cursor).
+ *
  * @returns {{ data: object, warnings: string[], systems: number, locations: number }}
  */
 function buildLaydownStateExport() {
   const warnings = [];
   const defaults = {};
   let systems = 0;
+  // Round to 6 decimals (the precision of chip values in files).
   const round6 = x => Math.round(x * 1e6) / 1e6;
 
   for (const target of appTargetCatalog) {
@@ -4939,6 +6198,7 @@ function buildLaydownStateExport() {
       const size = chipSizeFor(def);
       let chips;
       if (size > 0) {
+        // Full magazine as the cards show it (missing key in globalMagState = full).
         const full   = catalog.isShared ? catalog.magazinePerBattery : catalog.magazinePerBattery * def.quantity;
         const loaded = def.id in globalMagState ? globalMagState[def.id] : full;
         chips = round6(loaded / size + (def.reloads ?? 0));
@@ -4957,24 +6217,34 @@ function buildLaydownStateExport() {
 
   const base    = (document.getElementById('laydown-badge')?.textContent || '').trim() || 'Default';
   const attacks = simHistory.slice(1, simHistoryCursor + 1).filter(s => s.type === 'attack').length;
+  // Drop an earlier " — state after …" suffix so names do not stack.
   const name    = `${base.replace(/ — state after .*$/, '')} — state after ${attacks} attack${attacks !== 1 ? 's' : ''}`;
   return { data: { version: '1.0', name, defaults }, warnings, systems, locations: Object.keys(defaults).length };
 }
 
-/** Download the current laydown state as a JSON file. */
+/**
+ * Download the current laydown state as a JSON file ("Export Laydown" header button).
+ *
+ * Returns nothing. Starts a browser download named
+ * `<name slug>_<YYYY-MM-DD_HHMM>.json`, logs warnings to the console and shows
+ * a toast. Shows an error toast when no system is deployed.
+ */
 function exportLaydownState() {
   const { data, warnings, systems, locations } = buildLaydownStateExport();
   if (systems === 0) { showToast('No systems are deployed — nothing to export.', true); return; }
 
   const now   = new Date();
+  // Two-digit zero padding for the file-name time stamp.
   const pad   = n => String(n).padStart(2, '0');
   const stamp = `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}_${pad(now.getHours())}${pad(now.getMinutes())}`;
+  // Slug: lower case, runs of other characters → "_", trimmed, at most 60 characters.
   const slug  = data.name.toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '').slice(0, 60) || 'laydown';
   const blob  = new Blob([JSON.stringify(data, null, 2) + '\n'], { type: 'application/json' });
   const url   = URL.createObjectURL(blob);
   const a     = document.createElement('a');
   a.href = url; a.download = `${slug}_${stamp}.json`;
   document.body.appendChild(a); a.click(); a.remove();
+  // Revoke the object URL after the click has started the download.
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 
   for (const w of warnings) console.warn('[export laydown]', w);
@@ -4987,7 +6257,12 @@ function exportLaydownState() {
 // Laydown import
 // ─────────────────────────────────────────────────────────────────────────────
 
-/** Update the header badge to reflect the active laydown source. */
+/**
+ * Update the header badge to reflect the active laydown source.
+ *
+ * @param {string|null} name  laydown name; null or '' shows "Default"
+ * Returns nothing. Updates #laydown-badge (text and custom style).
+ */
 function renderLaydownBadge(name) {
   const badge = document.getElementById('laydown-badge');
   if (!badge) return;
@@ -4996,7 +6271,12 @@ function renderLaydownBadge(name) {
   badge.classList.toggle('laydown-badge--custom', !isDefault);
 }
 
-/** Update the header badge to reflect the active attack strategy. */
+/**
+ * Update the header badge to reflect the active attack strategy.
+ *
+ * @param {string|null} name  attack file name; null or '' shows "—"
+ * Returns nothing. Updates #attack-badge.
+ */
 function renderAttackBadge(name) {
   const badge = document.getElementById('attack-badge');
   if (!badge) return;
@@ -5009,6 +6289,16 @@ function renderAttackBadge(name) {
  * Parse and apply a laydown JSON file (same schema as defaults.json).
  * Fully replaces all target defense assignments — targets not listed in the
  * file are left with empty defense arrays.
+ *
+ * Handles the file chosen after "Import Laydown". Asks the user to confirm
+ * first. Quantities are whole systems (parseInt; fractions are truncated).
+ *
+ * @param {File} file  laydown JSON file ({ version, name, defaults })
+ * @returns {Promise<void>} resolves before the file is read (FileReader is async)
+ * Side effects: replaces every target's defenses and clears coverage
+ * switches and magazines; saves the catalog, magazines and session; sets the
+ * laydown badge name (LAYDOWN_NAME_KEY); clears the manifest, the per-target
+ * cache and the shown result. The history is kept as it is.
  */
 async function importLaydown(file) {
   const confirmed = await showModal({
@@ -5137,6 +6427,15 @@ async function importLaydown(file) {
  * Parse and apply an attack queue JSON file.
  * Schema: { version, attacks: [{ targetId, platforms: [{ platformId, type?, quantity }] }] }
  * Fully replaces the existing queue. Resets all interceptor loadouts to default.
+ *
+ * Handles the file chosen after "Import Attacks". Asks the user to confirm
+ * first. Invalid attacks and platforms are skipped with a console warning.
+ *
+ * @param {File} file  attack JSON file ({ version, name, attacks })
+ * @returns {Promise<void>} resolves before the file is read (FileReader is async)
+ * Side effects: replaces attackQueue; clears globalMagState (entries with
+ * fewer chips than systems are not set back to their reduced start); saves
+ * magazines and session; sets the attack badge name (ATTACK_NAME_KEY).
  */
 async function importAttackQueue(file) {
   const confirmed = await showModal({
@@ -5206,6 +6505,7 @@ async function importAttackQueue(file) {
 
         // Optional type field — normalise and validate against catalog
         if (p.type !== undefined) {
+          // "Cruise Missile", "cruise-missile" → "cruise_missile". Only a warning; the catalog type is used.
           const normType   = p.type.toLowerCase().replace(/[\s-]+/g, '_');
           const catalogType = PLATFORM_CATALOG[p.platformId].type;
           if (normType !== catalogType) {
@@ -5267,6 +6567,9 @@ async function importAttackQueue(file) {
 /**
  * Reset simulation history to a single "Initial State" entry.
  * Called by the _direct import functions to give each batch run a clean slate.
+ *
+ * Returns nothing. Replaces simHistory and the cursor, clears pendingCapMoves.
+ * Does not save to localStorage.
  */
 function _resetSimulationHistory() {
   simHistory       = [];
@@ -5289,6 +6592,12 @@ function _resetSimulationHistory() {
  * Return serialised simulation results for the current history.
  * Called by batch-sim.js via page.evaluate() after _simulateQueueDirect().
  * Returns one entry per attack (skips the initial-state and reload entries).
+ *
+ * Uses each attack's stored results (without manual overrides).
+ *
+ * @returns {object[]} per attack: { targetId, targetName, manifest[],
+ *   byThreatType[] (counts per type and platform), interceptors: { us, allied }
+ *   (tracked systems only), magazineExhausted[], engagementConfig }
  */
 function _getSimulationResults() {
   const TRACKED_SYSTEMS = ['thaad', 'patriot', 'aegis_sm2', 'aegis_sm3', 'aegis_sm6'];
@@ -5310,6 +6619,7 @@ function _getSimulationResults() {
         if (TRACKED_SYSTEMS.includes(eng.systemId)) {
           const used = eng.interceptorsUsed || 0;
           if (used > 0) {
+            // Any operator other than exactly 'United States' counts as allied.
             const bucket = operatorMap[eng.defId] === 'United States' ? 'us' : 'allied';
             interceptors[bucket][eng.systemId] = (interceptors[bucket][eng.systemId] || 0) + used;
           }
@@ -5359,6 +6669,9 @@ function _getSimulationResults() {
  * FileReader. Identical logic to importLaydown's reader.onload body.
  *
  * @param {object} data - parsed laydown JSON (same schema as defaults.json)
+ * @throws {Error} when data has no "defaults" object
+ * Side effects: as importLaydown, and also resets the history to a single
+ * Initial State entry (importLaydown keeps the history).
  * @returns {{ targetsUpdated: number, warnings: string[] }}
  */
 function _importLaydownDirect(data) {
@@ -5446,6 +6759,10 @@ function _importLaydownDirect(data) {
  * body. Also resets magazine state and simulation history for a clean run.
  *
  * @param {object} data - parsed attacks JSON ({ attacks: [...] })
+ * @throws {Error} when data has no "attacks" array
+ * Side effects: replaces attackQueue, clears magazines (saved) and the attack
+ * badge name, resets history, the per-target cache, manifest and shown result.
+ * Does not save the session or the history.
  * @returns {{ queueLength: number, warnings: string[] }}
  */
 function _importAttackQueueDirect(data) {
@@ -5544,6 +6861,8 @@ function _importAttackQueueDirect(data) {
  * Execute the current attack queue without any confirmation modal or UI update.
  * Magazine depletion carries across entries exactly as in the interactive path.
  *
+ * Side effects: empties attackQueue and appends one history entry per attack
+ * (see _runOneQueuedAttack). Saves nothing beyond what that function saves.
  * @returns {number}  number of attacks executed
  */
 function _simulateQueueDirect() {
@@ -5560,7 +6879,12 @@ function _simulateQueueDirect() {
 // Attack queue
 // ─────────────────────────────────────────────────────────────────────────────
 
-/** Move the current manifest + selected target into the attack queue. */
+/**
+ * Move the current manifest + selected target into the attack queue ("+ Add to Queue").
+ *
+ * Returns nothing. Appends a queue entry (deep copy of the manifest), clears
+ * the manifest (which saves the session), renders the queue and shows a toast.
+ */
 function addToQueue() {
   if (!selectedTargetId || attackManifest.length === 0) return;
   const target = getTarget(selectedTargetId);
@@ -5577,13 +6901,26 @@ function addToQueue() {
   showToast(`Added to queue (${attackQueue.length} attack${attackQueue.length !== 1 ? 's' : ''} staged)`);
 }
 
+/**
+ * Remove one attack from the queue (✕ on a queue entry).
+ *
+ * @param {string} id  queue entry id
+ * Returns nothing. Re-renders the queue and saves the session.
+ */
 function removeFromQueue(id) {
   attackQueue = attackQueue.filter(e => e.id !== id);
   renderQueuePanel();
   saveSessionState();
 }
 
-/** Move a queue entry up (dir = -1) or down (dir = +1). */
+/**
+ * Move a queue entry up (dir = -1) or down (dir = +1) (↑ / ↓ on a queue entry).
+ *
+ * @param {string} id   queue entry id
+ * @param {number} dir  -1 or +1
+ * Returns nothing. Re-renders the queue and saves the session. Does nothing
+ * at the ends of the queue.
+ */
 function moveQueueEntry(id, dir) {
   const idx = attackQueue.findIndex(e => e.id === id);
   if (idx < 0) return;
@@ -5594,6 +6931,13 @@ function moveQueueEntry(id, dir) {
   saveSessionState();
 }
 
+/**
+ * Render the attack queue panel: one row per staged attack (number, target,
+ * platforms, layer counts set) with ↑ ↓ ✕ buttons, and the count on the
+ * "▶ Simulate Queue" button.
+ *
+ * Returns nothing. Hides #attack-queue when the queue is empty.
+ */
 function renderQueuePanel() {
   const container    = document.getElementById('attack-queue');
   const simQueueBtn  = document.getElementById('btn-simulate-queue');
@@ -5644,7 +6988,17 @@ function renderQueuePanel() {
   simQueueBtn.textContent = `▶ Simulate Queue (${attackQueue.length} attack${attackQueue.length !== 1 ? 's' : ''})`;
 }
 
-/** Confirm and sequentially execute every queued attack. */
+/**
+ * Confirm and sequentially execute every queued attack ("▶ Simulate Queue").
+ *
+ * Asks about later history first (_confirmTruncate), then shows the list of
+ * attacks in a modal. Each attack depletes the magazines for the next.
+ *
+ * @returns {Promise<void>}
+ * Side effects: empties the queue; appends one history entry per attack;
+ * selects the last attacked target and shows its result; saves history,
+ * seed and session; shows a toast.
+ */
 async function simulateQueue() {
   if (attackQueue.length === 0) return;
 
@@ -5716,6 +7070,13 @@ async function simulateQueue() {
  * Execute one queued attack entry.
  * Updates globalMagState, perTargetState, and simHistory — does NOT touch the
  * live UI; the caller handles display after the loop finishes.
+ *
+ * Used by simulateQueue() and _simulateQueueDirect(). The attack runs against
+ * the CAP positions at that moment and takes the pending CAP moves.
+ *
+ * @param {object} entry  queue entry ({ id, targetId, targetName, targetCountry, manifest })
+ * Returns nothing. Also saves the magazines to localStorage (not the history).
+ * An unknown target is skipped.
  */
 function _runOneQueuedAttack(entry) {
   const target = getTarget(entry.targetId);
@@ -5810,6 +7171,7 @@ function _reloadPlan(magState, reserves) {
         mag[def.id] = fullMag;                                        // full refill
         res[def.id] = Math.round((reserve - costChips) * 1e6) / 1e6;
       } else {
+        // +0.01: a reserve stored as 0.999999 chips still gives the whole interceptor.
         const toAdd = Math.floor(reserve * chipSize + 0.01);         // partial: whole interceptors (reserves kept to 6 decimals)
         if (toAdd > 0) mag[def.id] = current + toAdd;
         res[def.id] = 0;
@@ -5821,6 +7183,13 @@ function _reloadPlan(magState, reserves) {
   return { mag, res, systems, added };
 }
 
+/**
+ * History label of a reload entry.
+ *
+ * @param {number} systems  entries refilled
+ * @param {number} added    interceptors added
+ * @returns {string} e.g. "Reload — 4 systems, +96 missiles"
+ */
 function _reloadLabel(systems, added) {
   return `Reload — ${systems} system${systems !== 1 ? 's' : ''}, +${added} missile${added !== 1 ? 's' : ''}`;
 }
@@ -5829,6 +7198,16 @@ function _reloadLabel(systems, added) {
  * Reload all defense systems across all targets.
  * Consumes reloads fractionally: cost = missiles_needed / full_loadout.
  * Creates a 'reload' history snapshot and guards against discarding forward states.
+ *
+ * Handles the "↻ Reload" button. The cost is per chip: interceptors needed ÷
+ * chip size (one system load), as in _reloadPlan().
+ *
+ * @returns {Promise<void>}
+ * Side effects: sets globalMagState and def.reloads; appends a 'reload'
+ * history entry; saves magazines, catalog, history and session; hides the
+ * results panel; re-renders the defense panel; shows a toast.
+ * Note: the later-history prompt runs before the tool knows whether there is
+ * anything to reload.
  */
 async function performGlobalReload() {
   if (!await _confirmTruncate()) return;
@@ -5881,6 +7260,13 @@ async function performGlobalReload() {
 // Event wiring
 // ─────────────────────────────────────────────────────────────────────────────
 
+/**
+ * Attach every static control of index.html to its handler. Called once by
+ * init(). Controls built at render time (cards, result rows, queue rows) are
+ * wired where they are built.
+ *
+ * Returns nothing.
+ */
 function wireEvents() {
   // Target selection
   document.getElementById('target-select').addEventListener('change', (e) => {
@@ -5948,6 +7334,7 @@ function wireEvents() {
   // Confirm add defense
   document.getElementById('btn-confirm-add-defense').addEventListener('click', () => {
     const systemId = document.getElementById('defense-system-select').value;
+    // Presets use each component's own quantity; the quantity box is disabled for them.
     const qty      = parseInt(document.getElementById('defense-quantity').value) || 1;
     const notes    = document.getElementById('defense-notes').value.trim();
 
@@ -6034,6 +7421,7 @@ function wireEvents() {
   });
 
   // Clear results
+  // "Clear" in the results header only hides the panel; history and overrides stay.
   document.getElementById('btn-clear-results').addEventListener('click', () => {
     document.getElementById('simulation-results').classList.add('hidden');
   });
@@ -6096,6 +7484,7 @@ function wireEvents() {
     .addEventListener('click', closeHistoryDialog);
 
   // ── Modal — ESC key dismisses ─────────────────────────────────────────────
+  // Escape cancels an open modal (resolves it with false). It does not close the History dialog.
   document.addEventListener('keydown', (e) => {
     if (e.key === 'Escape') {
       if (!document.getElementById('modal-overlay').classList.contains('hidden')) {
@@ -6112,6 +7501,9 @@ function wireEvents() {
 /**
  * Re-hydrate the UI from the session variables that loadData() populated from
  * localStorage. Called at the end of init() once the DOM and catalogs are ready.
+ *
+ * Returns nothing. Selects the saved target, restores its cached result
+ * globals (not lastSimSnapshotId), and renders the manifest, queue and results.
  */
 function _restoreSession() {
   // ── Restore target selection ──────────────────────────────────────────────
@@ -6157,6 +7549,17 @@ function _restoreSession() {
 // Bootstrap
 // ─────────────────────────────────────────────────────────────────────────────
 
+/**
+ * Page start-up (DOMContentLoaded). Order matters: data and saved state
+ * first, then the catalogs, then the Pk table and doctrine (they need the
+ * catalogs), then the static UI, the event wiring and the restored session.
+ * Old reload counts are converted last, because the conversion needs
+ * DEFENSE_CATALOG.
+ *
+ * @returns {Promise<void>}
+ * Side effect: sets window._appReady = true when done (the batch runner and
+ * the e2e checks wait for it).
+ */
 async function init() {
   await loadData();
   mergeLoadedData();

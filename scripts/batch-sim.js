@@ -11,14 +11,48 @@
  * Magazine state resets between attack files (fresh start per pairing) but
  * carries over within a single attack queue (as specified).
  *
+ * Runs as a Node script. It starts a static file server on 127.0.0.1:8732,
+ * opens index.html in headless Chromium (Playwright) and calls the tool's
+ * automation hooks through page.evaluate(): window._setSeed,
+ * _importPkTableDirect, _importDoctrineDirect, _importLaydownDirect,
+ * _importAttackQueueDirect, _simulateQueueDirect, _getSimulationResults and
+ * _buildPrintDocument (all in js/app.js and js/prng.js).
+ *
+ * Random draws: the seed is set to FIXED_SEED once, before the first
+ * combination. A combination's draws therefore depend on the combinations
+ * that ran before it; adding or removing an input file can change the
+ * results of later combinations.
+ *
+ * Inputs:
+ *   data/batch/laydowns/*.json  laydown files ({ version, name, defaults })
+ *   data/batch/attacks/*.json   attack files ({ name, attacks: [{ targetId,
+ *                               platforms: [{ platformId, quantity }] }] })
+ *   Both lists are sorted by file name. Sub-folders are ignored. The "name"
+ *   field gives the display name; the file stem is the fallback.
+ *
  * Output directory:  output/YYYY-MM-DD_HH-MM-SS/
  * Individual PDFs:   {laydown-name}__{attack-name}.pdf
+ * Title pages:       title__{laydown-name}__{attack-name}.pdf (one A4 page each;
+ *                    kept in the folder after they are merged)
  * Combined PDF:      combined.pdf  (all combinations, sorted laydown → attack,
  *                    with title pages, duplex-safe odd-page breaks, bookmarks)
+ * Spreadsheet:       results.xlsx  (one row per combination, one column per
+ *                    attacked target: "<manifest> → <leakers per threat type>")
+ * Raw results:       sim_data.json (_getSimulationResults() output, keyed
+ *                    "{laydown-name}__{attack-name}")
  *
  * Usage:
  *   npm run batch
  *   node scripts/batch-sim.js [--pk <pk-table.json>] [--doctrine <doctrine.json>]
+ *
+ * Options:
+ *   --pk <file>        Pk table to import before the batch (path relative to
+ *                      the current folder). Default: the tool's data/pk-table.json.
+ *   --doctrine <file>  doctrine to import before the batch. Default: the
+ *                      tool's data/doctrine.json.
+ *
+ * Exit code: 0 when the run completes (failed combinations are logged and
+ * skipped); 1 when an input folder is empty or on a fatal error.
  *
  * Prerequisites:
  *   npm install
@@ -41,6 +75,11 @@ const ROOT      = path.join(__dirname, '..');
 //   --pk <file>        Pk table JSON to load before the batch (default: data/pk-table.json via the app)
 //   --doctrine <file>  doctrine JSON to load before the batch (default: data/doctrine.json via the app)
 const argv   = process.argv.slice(2);
+/**
+ * Gets the value that follows a command-line flag.
+ * @param {string} name  flag, for example "--pk"
+ * @returns {string|null} the next argument, or null when the flag is absent
+ */
 const argOpt = name => { const i = argv.indexOf(name); return i >= 0 ? argv[i + 1] : null; };
 const PK_FILE       = argOpt('--pk');
 const DOCTRINE_FILE = argOpt('--doctrine');
@@ -59,9 +98,18 @@ const MIME = {
   '.ico':  'image/x-icon'
 };
 
+/**
+ * Starts a static HTTP server for the repository.
+ *
+ * @param {string} root  absolute folder to serve ("/" serves root/index.html)
+ * @param {number} [port=8732]  TCP port on 127.0.0.1
+ * @returns {Promise<{server: http.Server, url: string}>} the running server
+ *   and its base URL; rejects when the port is in use
+ */
 function startServer(root, port = 8732) {
   return new Promise((resolve, reject) => {
     const server = http.createServer((req, res) => {
+      // Drop the query string and every ".." so a request cannot leave root.
       const safePath = req.url.split('?')[0].replace(/\.\./g, '');
       const filePath = path.join(root, safePath === '/' ? 'index.html' : safePath);
 
@@ -90,6 +138,12 @@ function startServer(root, port = 8732) {
 // Timestamp helper
 // ─────────────────────────────────────────────────────────────────────────────
 
+/**
+ * Formats a local date and time as a folder-safe stamp.
+ *
+ * @param {Date} [d=new Date()]  the time to format (local time zone)
+ * @returns {string} "YYYY-MM-DD_HH-MM-SS"
+ */
 function timestamp(d = new Date()) {
   const pad = n => String(n).padStart(2, '0');
   return `${d.getFullYear()}-${pad(d.getMonth()+1)}-${pad(d.getDate())}_` +
@@ -100,8 +154,17 @@ function timestamp(d = new Date()) {
 // Title page HTML
 // ─────────────────────────────────────────────────────────────────────────────
 
+/**
+ * Builds a stand-alone HTML page for the title page of one combination.
+ * main() loads it with page.setContent() and prints it to a one-page PDF.
+ *
+ * @param {string} laydownName  laydown display name (HTML-escaped here)
+ * @param {string} attackName   attack strategy display name (HTML-escaped here)
+ * @returns {string} complete HTML document
+ */
 function buildTitlePageHtml(laydownName, attackName) {
-  const esc = s => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+  // Escapes &, < and > for element text (the names are not used in attributes).
+  const esc =s => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
   return `<!DOCTYPE html>
 <html>
 <head>
@@ -179,15 +242,31 @@ function buildTitlePageHtml(laydownName, attackName) {
 // pageIndex is 0-based index into the combined document's page list.
 // ─────────────────────────────────────────────────────────────────────────────
 
+/**
+ * Adds a two-level bookmark tree (laydown → attack) to a PDF.
+ * pdf-lib has no outline API, so the outline dictionaries are written as
+ * low-level PDF objects: each item links to its parent and to its
+ * previous and next sibling.
+ *
+ * @param {PDFDocument} pdfDoc  the combined document (changed in place)
+ * @param {Array<{displayName: string, pageIndex: number,
+ *   children: Array<{displayName: string, pageIndex: number}>}>} groups
+ *   one group per laydown, children are its attacks; pageIndex is 0-based
+ *
+ * Returns nothing. Sets /Outlines and /PageMode /UseOutlines on the
+ * document catalog, so readers open with the bookmark panel shown.
+ */
 function addOutlines(pdfDoc, groups) {
   const ctx = pdfDoc.context;
   if (groups.length === 0) return;
 
+  // Reserve object references first: siblings refer to each other, so all
+  // refs must exist before any outline dictionary is assigned.
   const rootRef      = ctx.nextRef();
   const groupRefs    = groups.map(() => ctx.nextRef());
   const childRefGrid = groups.map(g => g.children.map(() => ctx.nextRef()));
 
-  // Destination: jump to top of the given page, fit width.
+  // Destination: jump to the given page, whole page fitted in the window (/Fit).
   const makeDest = pageIndex => [pdfDoc.getPage(pageIndex).ref, PDFName.of('Fit')];
 
   // Child (attack) outline items
@@ -198,6 +277,7 @@ function addOutlines(pdfDoc, groups) {
         Title:  PDFString.of(children[ci].displayName),
         Parent: groupRefs[gi],
         Dest:   makeDest(children[ci].pageIndex),
+        // Spreading `false` adds no keys, so the first item has no Prev and the last no Next.
         ...(ci > 0                   && { Prev: childRefGrid[gi][ci - 1] }),
         ...(ci < children.length - 1 && { Next: childRefGrid[gi][ci + 1] }),
       }));
@@ -221,7 +301,7 @@ function addOutlines(pdfDoc, groups) {
     }));
   }
 
-  // Outline root
+  // Outline root (Count = number of visible top-level items, the laydowns)
   ctx.assign(rootRef, ctx.obj({
     Type:  PDFName.of('Outlines'),
     First: groupRefs[0],
@@ -240,6 +320,17 @@ function addOutlines(pdfDoc, groups) {
 //                 attackDisplayName, pdfPath, titlePdfPath.
 // ─────────────────────────────────────────────────────────────────────────────
 
+/**
+ * Merges every title page and report PDF into one combined.pdf with bookmarks.
+ * For each combination: its title page, then its report, then a blank A4
+ * page when needed so the next combination starts on a front (odd) page.
+ *
+ * @param {Array<object>} combinations  combo objects in laydown → attack order
+ *   (fields listed above); every pdfPath and titlePdfPath must exist
+ * @param {string} outDir  output folder; combined.pdf is written there
+ * @returns {Promise<void>} Returns nothing. Writes outDir/combined.pdf and
+ *   logs its page count.
+ */
 async function buildCombinedPdf(combinations, outDir) {
   const combined = await PDFDocument.create();
   let currentPage = 0;
@@ -287,7 +378,7 @@ async function buildCombinedPdf(combinations, outDir) {
       // currentPage is 0-based count; page numbers are 1-based, so an odd
       // currentPage means the last page carries an odd number (front side).
       if (currentPage % 2 !== 0) {
-        combined.addPage([595.28, 841.89]);  // blank A4
+        combined.addPage([595.28, 841.89]);  // blank A4 (210 × 297 mm in PDF points, 1 pt = 1/72 in)
         currentPage++;
       }
     }
@@ -316,6 +407,7 @@ async function buildCombinedPdf(combinations, outDir) {
 // }]
 // ─────────────────────────────────────────────────────────────────────────────
 
+// Threat type key → short label used in the spreadsheet cells.
 const THREAT_LABELS = {
   mrbm:         'MRBM',
   srbm:         'SRBM',
@@ -325,6 +417,16 @@ const THREAT_LABELS = {
   fpv:          'FPV',
 };
 
+/**
+ * Formats one attack as the text of one spreadsheet cell.
+ * verify-results.js parses this format back; keep the two in step.
+ *
+ * @param {object} attackEntry  one item of _getSimulationResults():
+ *   { manifest: [{platformName, count}], byThreatType: [{threatType, initialCount, finalCount}] }
+ * @returns {string} "<count>× <platform>; ... → <leakers> <type label>; ..."
+ *   (the outcome lists only threat types that had inbound platforms; with
+ *   none, the cell holds the manifest only)
+ */
 function formatCell(attackEntry) {
   // Manifest: "150× Shahed-238 (Geran-3); 50× Fateh-110"
   const manifest = attackEntry.manifest
@@ -343,6 +445,18 @@ function formatCell(attackEntry) {
   return outcome ? `${manifest} → ${outcome}` : manifest;
 }
 
+/**
+ * Writes results.xlsx: one row per combination, one column per attacked target.
+ * Columns follow the order in which targets first appear in the results.
+ * When one combination attacks the same target twice, the cell shows only
+ * the last attack on it.
+ *
+ * @param {Array<object>} rows  { laydownDisplayName, attackDisplayName, attacks }
+ *   per combination (layout above)
+ * @param {string} outDir  output folder
+ *
+ * Returns nothing. Writes outDir/results.xlsx (sheet "Results") and logs its size.
+ */
 function buildSpreadsheet(rows, outDir) {
   // Collect all target locations in first-appearance order
   const targetOrder = [];
@@ -374,7 +488,8 @@ function buildSpreadsheet(rows, outDir) {
   const wb = XLSX.utils.book_new();
   const ws = XLSX.utils.aoa_to_sheet(wsData);
 
-  // Auto-size columns (approximate: max char length in each column)
+  // Auto-size columns (approximate: max char length in each column, at least
+  // 10; then 2 characters of padding, at most 80 characters wide)
   const colWidths = wsData.reduce((acc, r) => {
     r.forEach((cell, ci) => {
       const len = String(cell ?? '').length;
@@ -395,6 +510,17 @@ function buildSpreadsheet(rows, outDir) {
 // Main
 // ─────────────────────────────────────────────────────────────────────────────
 
+/**
+ * Runs the whole batch: every laydown file × every attack file, in file-name
+ * order. For each combination it imports the laydown and the attack queue,
+ * runs the queue, saves the results and prints the report to a PDF. Then it
+ * makes the title pages, the combined PDF, the spreadsheet and sim_data.json.
+ *
+ * Returns nothing. Writes all output files into output/<timestamp>/ and logs
+ * progress. Exits the process with code 1 when an input folder has no files.
+ *
+ * @returns {Promise<void>}
+ */
 async function main() {
   const laydownDir = path.join(ROOT, 'data', 'batch', 'laydowns');
   const attackDir  = path.join(ROOT, 'data', 'batch', 'attacks');
@@ -447,7 +573,10 @@ async function main() {
   // Reset to the fixed seed so the full batch is reproducible from this point
   await page.evaluate(() => window._setSeed(window.FIXED_SEED));
 
-  // Optional engagement configuration overrides (otherwise the app's defaults apply)
+  // Optional engagement configuration overrides (otherwise the app's defaults apply).
+  // Each tuple: [flag for the log, file path or null, window hook to call].
+  // The import also persists in the page's localStorage, but the browser
+  // context is new on each run, so it does not carry to the next run.
   for (const [flag, file, hook] of [['--pk', PK_FILE, '_importPkTableDirect'], ['--doctrine', DOCTRINE_FILE, '_importDoctrineDirect']]) {
     if (!file) continue;
     const data = JSON.parse(fs.readFileSync(path.resolve(file), 'utf8'));
@@ -455,6 +584,7 @@ async function main() {
     console.log(`[batch] ${flag} ${file} → "${res.name}"${res.warnings.length ? ` (${res.warnings.length} warning(s))` : ''}`);
     res.warnings.forEach(w => console.warn(`  [warn]  ${w}`));
   }
+  // activePkName / activeDoctrineName are app.js globals (the names on the Pk and doctrine badges).
   const cfg = await page.evaluate(() => ({ pk: activePkName, doctrine: activeDoctrineName }));
   console.log(`[batch] Pk table "${cfg.pk}" · doctrine "${cfg.doctrine}"`);
   console.log('[batch] App ready\n');
@@ -472,7 +602,9 @@ async function main() {
 
     console.log(`[laydown] ${laydownDisplayName}`);
 
-    // Apply laydown — clears all defenses and restores them from the file
+    // Apply laydown — clears all defenses and restores them from the file.
+    // An exception in the page comes back as { error } so one bad file does
+    // not stop the batch.
     const ldResult = await page.evaluate((data) => {
       try {
         return window._importLaydownDirect(data);
@@ -521,7 +653,7 @@ async function main() {
 
       if (attacksRun === 0) {
         console.log('0 attacks run (queue was empty after validation)');
-        continue;
+        continue;   // no PDF and no spreadsheet row for this combination
       }
 
       // Capture simulation results for the spreadsheet before tearing down state
@@ -539,6 +671,8 @@ async function main() {
         return window._buildPrintDocument();
       });
 
+      // The is-printing class makes the stylesheet hide the app and show only
+      // #print-root, as the tool's own Print button does.
       await page.evaluate((html) => {
         document.getElementById('print-root').innerHTML = html;
         document.body.classList.add('is-printing');
@@ -583,6 +717,8 @@ async function main() {
   }
 
   // ── Generate title pages ──────────────────────────────────────────────────
+  // This replaces the tool page with each title page, so it must run after
+  // the last combination.
   if (combinations.length > 0) {
     console.log('[batch] Generating title pages...');
     for (const combo of combinations) {
@@ -625,6 +761,7 @@ async function main() {
   console.log(`[batch] Done — ${pdfCount} / ${total} PDF(s) written to:\n        ${outDir}`);
 }
 
+// Entry point: any uncaught error ends the process with exit code 1.
 main().catch(err => {
   console.error('[batch] Fatal error:', err);
   process.exit(1);

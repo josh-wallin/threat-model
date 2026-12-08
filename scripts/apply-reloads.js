@@ -21,10 +21,27 @@
  * Usage:
  *   node scripts/apply-reloads.js [path-to-xlsx]
  *   node scripts/apply-reloads.js          # defaults to ~/Downloads/Loadout Laydowns (1).xlsx
+ * No npm script runs it. No options.
+ *
+ * Inputs:  the xlsx workbook (sheets "Base" and "Strategy 1" … "Strategy 5";
+ *          row 1 has a "Location" column and one column per system name in
+ *          SYSTEM_MAP); the six laydown files below.
+ * Outputs: data/defaults.json and data/batch/laydowns/strategy_*_merged.json,
+ *          rewritten in place (2-space JSON); a report on the console.
+ *
+ * Runs in: Node script.
+ *
+ * Status: ONE-OFF MIGRATION (June 2026, updated for chips in October 2026).
+ * It is not part of the normal workflow. data/defaults.json now comes from
+ * Box through scripts/sync-laydown.js; a change written here to defaults.json
+ * is replaced by the next hourly sync. Run scripts/merge-laydowns.py first if
+ * the merged strategy files must be rebuilt: that script copies chips from
+ * defaults.json and the standalone files, so it loses the Strategy values
+ * written here.
  */
 
 import XLSXModule from 'xlsx';
-const XLSX = XLSXModule;
+const XLSX = XLSXModule;   // xlsx is a CommonJS package: use its default export
 import * as fs   from 'fs';
 import * as path from 'path';
 import * as os   from 'os';
@@ -34,6 +51,7 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT      = path.join(__dirname, '..');
 
 // ── Spreadsheet column name → JSON system ID ──────────────────────────────────
+// Columns not listed here are ignored. Aegis (SM-2/3/6) and patrol systems have no column.
 
 const SYSTEM_MAP = {
   'THAAD':               'thaad',
@@ -54,6 +72,7 @@ const SYSTEM_MAP = {
 };
 
 // ── Spreadsheet location name → JSON targetId ─────────────────────────────────
+// Rows whose Location is not listed here are ignored (no warning).
 
 const LOCATION_MAP = {
   'Manama':                                         'manama',
@@ -113,6 +132,7 @@ const LOCATION_MAP = {
 };
 
 // ── Target JSON files ─────────────────────────────────────────────────────────
+// Each laydown file and the workbook sheet that supplies its values.
 
 const LAYDOWN_FILES = [
   {
@@ -143,7 +163,17 @@ const LAYDOWN_FILES = [
 
 // ── Parse a worksheet → Map<targetId, Map<systemId, reloadCount>> ─────────────
 
+/**
+ * Reads the chip counts from one worksheet.
+ * Only cells with a number greater than 0 are read; empty, zero and
+ * non-numeric cells are skipped.
+ *
+ * @param {Object} ws  an xlsx worksheet object
+ * @returns {Map<string, Map<string, number>>} target id → (system id → count);
+ *   targets with no counts are left out
+ */
 function parseSheet(ws) {
+  // header: 1 → array of row arrays; defval '' → empty cells are '' (not missing).
   const rows = XLSX.utils.sheet_to_json(ws, { header: 1, defval: '' });
   if (rows.length < 2) return new Map();
 
@@ -170,6 +200,7 @@ function parseSheet(ws) {
       const raw = row[col];
       if (raw === '' || raw === null || raw === undefined) continue;
       const n = Number(raw);
+      // n > 0: a 0 in the sheet cannot set chips to 0 (starts empty); it is skipped.
       if (!isNaN(n) && n > 0) sysMap.set(sysId, n);
     }
     if (sysMap.size > 0) result.set(targetId, sysMap);
@@ -179,6 +210,14 @@ function parseSheet(ws) {
 
 // ── Merge base + strategy maps (strategy overrides base) ──────────────────────
 
+/**
+ * Combines the Base counts with one strategy's counts; a strategy value
+ * replaces the Base value for the same target and system.
+ *
+ * @param {Map<string, Map<string, number>>} baseMap   counts from the Base sheet
+ * @param {Map<string, Map<string, number>>} stratMap  counts from a Strategy sheet
+ * @returns {Map<string, Map<string, number>>} a new map; the inputs are not changed
+ */
 function mergeWithBase(baseMap, stratMap) {
   const merged = new Map();
   // Start with all base entries
@@ -198,6 +237,17 @@ function mergeWithBase(baseMap, stratMap) {
 
 // ── Apply effective reload map to a laydown JSON object ───────────────────────
 
+/**
+ * Writes the chip counts into the entries of a laydown, in place.
+ * Entries are matched by target id and system id only, so two entries of
+ * the same system at one target get the same count.
+ *
+ * @param {Object} laydown  a parsed laydown file ({ defaults: { targetId: [entries] } });
+ *                          its entries are changed
+ * @param {Map<string, Map<string, number>>} effectiveMap  target id → (system id → chips)
+ * @returns {{updated: number, skipped: number}} updated = entries changed;
+ *   skipped = entries with no value in the sheet (left unchanged)
+ */
 function applyReloads(laydown, effectiveMap) {
   let updated  = 0;
   let skipped  = 0;
@@ -207,6 +257,7 @@ function applyReloads(laydown, effectiveMap) {
     for (const entry of entries) {
       const count = sysMap?.get(entry.system);
       if (count !== undefined) {
+        // Also rewrite an entry that has the right value under the legacy `reloads` key.
         if (entry.chips !== count || 'reloads' in entry) {
           delete entry.reloads;
           entry.chips = count;
@@ -245,6 +296,7 @@ for (const { file, sheet } of LAYDOWN_FILES) {
     continue;
   }
 
+  // defaults.json takes the Base sheet only; a strategy file takes Base plus its own sheet.
   const effectiveMap = isBase
     ? baseMap
     : mergeWithBase(baseMap, parseSheet(stratSheet));
@@ -252,6 +304,7 @@ for (const { file, sheet } of LAYDOWN_FILES) {
   const laydown = JSON.parse(fs.readFileSync(file, 'utf8'));
   const { updated, skipped } = applyReloads(laydown, effectiveMap);
 
+  // The file is always rewritten (2-space JSON), also when no entry changed.
   fs.writeFileSync(file, JSON.stringify(laydown, null, 2) + '\n', 'utf8');
   console.log(`[${sheet}]  ${path.basename(file)}`);
   console.log(`           ${updated} reloads updated, ${skipped} entries not in spreadsheet (left unchanged)`);

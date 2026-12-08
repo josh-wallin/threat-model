@@ -1,4 +1,15 @@
 #!/usr/bin/env python3
+# Usage: python3 scripts/merge-laydowns.py   (no arguments, no options, no npm script)
+# Runs in: Python 3 script (standard library only).
+# Inputs:  data/defaults.json; every *.json in data/batch/laydowns/standalone/.
+# Outputs: data/batch/laydowns/<stem>_merged.json, one per standalone file
+#          (overwritten); one summary line per file on stdout.
+# Status: OCCASIONAL MAINTENANCE step for the batch laydowns (last run June
+#   2026). It is not part of the normal workflow. data/defaults.json changes
+#   hourly from Box, so the committed *_merged.json files no longer match a
+#   new merge. A new run also drops the Strategy chips values that
+#   scripts/apply-reloads.js wrote into the merged files (chips are copied
+#   from defaults.json and the standalone files only).
 """
 merge-laydowns.py — Re-merge defaults.json with each standalone laydown file.
 
@@ -21,12 +32,18 @@ import pathlib
 import sys
 import copy
 
+# Repository root: the parent of scripts/.
 ROOT         = pathlib.Path(__file__).resolve().parent.parent
 DEFAULTS_PATH = ROOT / 'data' / 'defaults.json'
 STANDALONE_DIR = ROOT / 'data' / 'batch' / 'laydowns' / 'standalone'
 MERGED_DIR     = ROOT / 'data' / 'batch' / 'laydowns'
 
 
+# Adds one standalone laydown on top of the default laydown (rules in the
+# module docstring). Entries match by system id only; the operator is not compared.
+# Args: defaults — { target id: [entries] } from defaults.json (not changed);
+#       standalone — { target id: [entries] } from one standalone file (not changed).
+# Returns: a new { target id: [entries] }; defaults targets first, then new targets.
 def merge(defaults: dict, standalone: dict) -> dict:
     """
     Both arguments are 'defaults' dicts: { targetId: [entry, ...] }.
@@ -43,12 +60,13 @@ def merge(defaults: dict, standalone: dict) -> dict:
 
         # Target exists in both — merge entry-by-entry by system id
         existing = result[target_id]
+        # When a target has two entries of one system, the last one gets the added quantity.
         existing_by_system = {e['system']: e for e in existing}
 
         for sa_entry in sa_entries:
             system = sa_entry['system']
             if system in existing_by_system:
-                # Same system — add quantities
+                # Same system — add quantities (changes the copied entry in `result`)
                 existing_by_system[system]['quantity'] += sa_entry['quantity']
             else:
                 # New system for this target — append
@@ -57,6 +75,9 @@ def merge(defaults: dict, standalone: dict) -> dict:
     return result
 
 
+# Command-line entry point: merges every standalone file with defaults.json
+# and writes the *_merged.json files.
+# Returns: None. Exits with code 1 when there is no standalone file.
 def main():
     defaults_data = json.loads(DEFAULTS_PATH.read_text())
     defaults      = defaults_data['defaults']
@@ -80,11 +101,13 @@ def main():
             stem = stem[:-len('_merged')]
         out_path = MERGED_DIR / f'{stem}_merged.json'
 
+        # Output keys: version, name (when set), defaults. No _instructions block.
         out_data = {'version': sa_version}
         if sa_name:
             out_data['name'] = sa_name
         out_data['defaults'] = merged_defaults
 
+        # json.dumps escapes non-ASCII characters (ensure_ascii default is True).
         out_path.write_text(json.dumps(out_data, indent=2) + '\n')
 
         n_targets = len(merged_defaults)

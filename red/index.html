@@ -12,6 +12,9 @@
 </head>
 <body>
 
+  <!-- Page header: title, attack set name, and the page buttons (Import
+       Attacks…, Clear All, Export Attacks, back to the tool).
+       red.js wires the buttons in wireRedEvents(). -->
   <header>
     <div class="header-content">
       <div class="header-title">
@@ -19,6 +22,7 @@
         <p class="header-sub">Red Team — Build &amp; Export up to Five Attacks</p>
       </div>
       <div class="header-controls builder-controls">
+        <!-- Attack set name: written to the exported file; blank = timestamped name -->
         <div class="builder-name-field">
           <label for="attacks-name">Attack set name</label>
           <input type="text" id="attacks-name" placeholder="red_attacks_[date]_[time]" autocomplete="off">
@@ -38,6 +42,7 @@
     </div>
   </main>
 
+  <!-- Footer notice: the draft is stored apart from the main tool -->
   <div class="storage-notice">
     ⚠ This draft is saved in browser <code>localStorage</code> under its own key and
     <strong>does not change</strong> the Strike Assessment Tool's queue, magazines, or history.
@@ -55,6 +60,7 @@
     </div>
   </div>
 
+  <!-- Hidden file picker, opened by the "Import Attacks…" button -->
   <input type="file" id="import-attacks-input" accept=".json" style="display:none">
 
   <!-- Scripts — load in dependency order -->
